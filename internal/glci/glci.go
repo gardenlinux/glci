@@ -5,9 +5,28 @@ import (
 	"fmt"
 	"maps"
 
+	"github.com/gardenlinux/glci/internal/env"
 	"github.com/gardenlinux/glci/internal/module"
 	"github.com/gardenlinux/glci/internal/publisher"
 )
+
+//nolint:gochecknoinits // This needs to be run as early as possible.
+func init() {
+	env.Clean("DEBUG")
+	env.Clean("DEFAULT_")
+	env.Clean("DYNAMIC_")
+	env.Clean("HTTPS_")
+	env.Clean("HTTP_")
+	env.Clean("NO_PROXY")
+	env.Clean("REGION_")
+	env.Clean("SSLKEYLOGFILE")
+	env.Clean("SSL_")
+	env.Clean("SYSTEM_")
+	env.Clean("XDG_")
+	env.Clean("http_")
+	env.Clean("https_")
+	env.Clean("no_proxy")
+}
 
 // GLCI is the root of the module system and contains everything else.
 type GLCI struct {

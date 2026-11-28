@@ -36,25 +36,18 @@ import (
 //nolint:gochecknoinits // Required for automatic registration.
 func init() {
 	env.Clean("AZURE_")
+	env.Clean("DEFAULT_")
+	env.Clean("IDENTITY_")
+	env.Clean("IMDS_")
+	env.Clean("MSAL_")
+	env.Clean("MSI_")
+	env.Clean("REGION_")
+	env.Clean("SYSTEM_")
 
 	module.RegisterImpl(PublishingTargetCategory, "Azure", func(b *module.Base) PublishingTarget {
-		p := &azure{
+		return &azure{
 			base: b,
 		}
-		p.world.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-			return int(p.world.credsGen.Load())
-		}), guard.DelegatingTimeoutPolicy{})
-		p.world.storageRetrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-			return int(p.world.storageCredsGen.Load())
-		}), guard.DelegatingTimeoutPolicy{})
-		p.china.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-			return int(p.china.credsGen.Load())
-		}), guard.DelegatingTimeoutPolicy{})
-		p.china.storageRetrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-			return int(p.china.storageCredsGen.Load())
-		}), guard.DelegatingTimeoutPolicy{})
-
-		return p
 	})
 }
 
@@ -93,13 +86,15 @@ type azure struct {
 }
 
 type azureEnvironment struct {
-	tokenCredential                     azureTokenCredential
-	credsGen                            atomic.Int64
-	retrier                             guard.Retrier
-	storageCreds                        *azblob.SharedKeyCredential
-	storageCredsGen                     atomic.Int64
-	storageRetrier                      guard.Retrier
-	storageClient                       *azblob.Client
+	tokenCredential azureTokenCredential
+	credsGen        atomic.Int64
+	retrier         guard.Retrier
+
+	storageCreds    *azblob.SharedKeyCredential
+	storageCredsGen atomic.Int64
+	storageRetrier  guard.Retrier
+	storageClient   *azblob.Client
+
 	subscriptionsClient                 *armsubscriptions.Client
 	imagesClient                        *armcompute.ImagesClient
 	galleryImagesClient                 *armcompute.GalleryImagesClient
@@ -450,8 +445,10 @@ func (*azure) architecture(arch gardenlinux.Architecture) (armcompute.Architectu
 	switch arch {
 	case gardenlinux.ArchitectureAMD64:
 		return armcompute.ArchitectureX64, nil
+
 	case gardenlinux.ArchitectureARM64:
 		return armcompute.ArchitectureArm64, nil
+
 	default:
 		return "", fmt.Errorf("unknown architecture %s", arch)
 	}
@@ -1807,6 +1804,24 @@ func (p *azure) Configure(rawCfg map[string]any) error {
 		}
 
 		p.enableChina = true
+	}
+
+	worldEnv := p.environment(false)
+	worldEnv.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+		return int(worldEnv.credsGen.Load())
+	}), guard.DelegatingTimeoutPolicy{})
+	worldEnv.storageRetrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+		return int(worldEnv.storageCredsGen.Load())
+	}), guard.DelegatingTimeoutPolicy{})
+
+	if p.enableChina {
+		chinaEnv := p.environment(true)
+		chinaEnv.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+			return int(chinaEnv.credsGen.Load())
+		}), guard.DelegatingTimeoutPolicy{})
+		chinaEnv.storageRetrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+			return int(chinaEnv.storageCredsGen.Load())
+		}), guard.DelegatingTimeoutPolicy{})
 	}
 
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)

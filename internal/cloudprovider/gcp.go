@@ -35,21 +35,33 @@ import (
 
 //nolint:gochecknoinits // Required for automatic registration.
 func init() {
+	env.Clean("BMS_")
+	env.Clean("CLOUD_RUN_")
+	env.Clean("CONTAINER_")
+	env.Clean("CSM_")
+	env.Clean("DYNAMIC_")
+	env.Clean("ENABLE_ENTERPRISE_")
 	env.Clean("EXPERIMENTAL_GOOGLE_")
+	env.Clean("FUNCTION_")
+	env.Clean("GAE_")
 	env.Clean("GCE_")
+	env.Clean("GCP_")
 	env.Clean("GOOGLE_")
+	env.Clean("GO_OTEL_")
+	env.Clean("GO_STORAGE_")
 	env.Clean("GRPC_")
+	env.Clean("HOSTNAME")
+	env.Clean("KUBERNETES_")
+	env.Clean("K_")
+	env.Clean("NAMESPACE")
 	env.Clean("OTEL_")
-	env.Clean("STORAGE_EMULATOR_HOST")
+	env.Clean("S2A_")
+	env.Clean("STORAGE_")
 
 	module.RegisterImpl(PublishingTargetCategory, "GCP", func(b *module.Base) PublishingTarget {
-		p := &gcp{
+		return &gcp{
 			base: b,
 		}
-		p.world.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-			return int(p.world.credsGen.Load())
-		}), guard.DelegatingTimeoutPolicy{})
-		return p
 	})
 }
 
@@ -80,9 +92,11 @@ type gcp struct {
 }
 
 type gcpEnvironment struct {
-	tokenSource            gcpTokenSource
-	credsGen               atomic.Int64
-	retrier                guard.Retrier
+	tokenSource gcpTokenSource
+	credsGen    atomic.Int64
+
+	retrier guard.Retrier
+
 	storageClient          *storage.Client
 	imagesClient           *compute.ImagesClient
 	globalOperationsClient *compute.GlobalOperationsClient
@@ -221,8 +235,10 @@ func (*gcp) architecture(arch gardenlinux.Architecture) (string, error) {
 	switch arch {
 	case gardenlinux.ArchitectureAMD64:
 		return "X86_64", nil
+
 	case gardenlinux.ArchitectureARM64:
 		return "ARM64", nil
+
 	default:
 		return "", fmt.Errorf("unknown architecture %s", arch)
 	}
@@ -840,6 +856,11 @@ func (p *gcp) Configure(rawCfg map[string]any) error {
 		return errors.New("missing bucket")
 	}
 
+	environment := p.environment()
+	environment.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+		return int(environment.credsGen.Load())
+	}), guard.DelegatingTimeoutPolicy{})
+
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
@@ -885,28 +906,29 @@ func (p *gcp) Stop(ctx context.Context) error {
 func (p *gcp) destroyClients() error {
 	environment := p.environment()
 
+	var err error
 	if environment.storageClient != nil {
-		err := environment.storageClient.Close()
-		if err != nil {
-			return fmt.Errorf("cannot close storage client: %w", err)
+		closeErr := environment.storageClient.Close()
+		if closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("cannot close storage client: %w", closeErr))
 		}
 	}
 
 	if environment.imagesClient != nil {
-		err := environment.imagesClient.Close()
-		if err != nil {
-			return fmt.Errorf("cannot close images client: %w", err)
+		closeErr := environment.imagesClient.Close()
+		if closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("cannot close images client: %w", closeErr))
 		}
 	}
 
 	if environment.globalOperationsClient != nil {
-		err := environment.globalOperationsClient.Close()
-		if err != nil {
-			return fmt.Errorf("cannot close global operations client: %w", err)
+		closeErr := environment.globalOperationsClient.Close()
+		if closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("cannot close global operations client: %w", closeErr))
 		}
 	}
 
-	return nil
+	return err
 }
 
 type countingRetrier struct {
