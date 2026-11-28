@@ -103,7 +103,7 @@ func (p *openstack) isConfigured() bool {
 
 type openstackOperationState struct {
 	Region string `json:"region,omitzero"`
-	Image  string `json:"image,omitzero"`
+	ID     string `json:"id,omitzero"`
 }
 
 type openstackPublishingOutput struct {
@@ -123,8 +123,13 @@ type openstackCredentials struct {
 	ApplicationCredentialSecret string `mapstructure:"application_credential_secret"`
 }
 
+type openstackCredentialsHandle struct {
+	credentials atomic.Pointer[openstackCredentials]
+}
+
 type openstackEnvironment struct {
-	credentials    atomic.Pointer[openstackCredentials]
+	credentialsHandle openstackCredentialsHandle
+
 	retrier        guard.Retrier
 	imageRetrier   guard.Retrier
 	publishRetrier guard.Retrier
@@ -139,7 +144,7 @@ func (p *openstack) applyCredentials(ctx context.Context, region string, rawCred
 	}
 
 	environment := p.environment(region)
-	environment.credentials.Store(&creds)
+	environment.credentialsHandle.credentials.Store(&creds)
 
 	if environment.imagesClient != nil {
 		return nil
@@ -164,7 +169,7 @@ func (p *openstack) applyCredentials(ctx context.Context, region string, rawCred
 	}
 
 	providerClient.ReauthFunc = func(ctx context.Context) error {
-		currentCreds := environment.credentials.Load()
+		currentCreds := environment.credentialsHandle.credentials.Load()
 		if currentCreds == nil {
 			return errors.New("credentials not set")
 		}
@@ -236,8 +241,10 @@ func (*openstack) variant(platform, variant string) (openstackVariant, error) {
 		switch platform {
 		case "openstack":
 			return openstackVariantVMware, nil
+
 		case "openstackbaremetal":
 			return openstackVariantMetal, nil
+
 		default:
 		}
 	}
@@ -245,8 +252,10 @@ func (*openstack) variant(platform, variant string) (openstackVariant, error) {
 	switch variant {
 	case string(openstackVariantVMware):
 		return openstackVariantVMware, nil
+
 	case string(openstackVariantMetal):
 		return openstackVariantMetal, nil
+
 	default:
 		return "", fmt.Errorf("invalid variant %s", variant)
 	}
@@ -256,8 +265,10 @@ func (*openstack) architecture(arch gardenlinux.Architecture) (string, error) {
 	switch arch {
 	case gardenlinux.ArchitectureAMD64:
 		return "AMD64", nil
+
 	case gardenlinux.ArchitectureARM64:
 		return "ARM64", nil
+
 	default:
 		return "", fmt.Errorf("unknown architecture %s", arch)
 	}
@@ -360,20 +371,26 @@ func (p *openstack) Publish(ctx context.Context, flavor string, manifest *garden
 				var imageID string
 				inErr := p.environment(region).publishRetrier.Do(ctx, "publish image", func(ctx context.Context) error {
 					var inInErr error
-					imageID, inInErr = p.createImage(ctx, region, source, imagePath.S3Key, image, variant)
+					imageID, inInErr = p.createImage(ctx, region, image, variant, arch, manifest.RequireUEFI)
 					if inInErr != nil {
 						return fmt.Errorf("cannot create image for region %s: %w", region, inInErr)
+					}
+					ctx = log.WithValues(ctx, "imageID", imageID)
+
+					inInErr = p.importImage(ctx, region, source, imagePath.S3Key, imageID)
+					if inInErr != nil {
+						return fmt.Errorf("cannot import image for region %s: %w", region, inInErr)
 					}
 
 					inInErr = p.waitForImage(ctx, imageID, region)
 					if inInErr == nil {
 						return nil
 					}
-					inInErr = fmt.Errorf("cannot finalize image %s in region %s: %w", imageID, region, inInErr)
+					inInErr = fmt.Errorf("cannot finalize image ID %s in region %s: %w", imageID, region, inInErr)
 
 					delErr := p.deleteImage(ctx, imageID, region, true)
 					if delErr != nil {
-						return errors.Join(inInErr, fmt.Errorf("cannot delete image %s in region %s: %w", imageID, region, delErr))
+						return errors.Join(inInErr, fmt.Errorf("cannot delete image ID %s in region %s: %w", imageID, region, delErr))
 					}
 
 					if errors.Is(inInErr, context.DeadlineExceeded) {
@@ -415,9 +432,9 @@ func (p *openstack) Publish(ctx context.Context, flavor string, manifest *garden
 	}, nil
 }
 
-func (p *openstack) createImage(ctx context.Context, region string, source ArtifactSource, key, image string,
-	variant openstackVariant,
-) (string, error) {
+func (p *openstack) createImage(ctx context.Context, region, image string, variant openstackVariant, arch string, requireUEFI bool) (string,
+	error,
+) {
 	var properties map[string]string
 	visibility := images.ImageVisibilityCommunity
 	switch variant {
@@ -444,17 +461,15 @@ func (p *openstack) createImage(ctx context.Context, region string, source Artif
 	default:
 		return "", fmt.Errorf("unsupported variant %s", variant)
 	}
-	url, err := source.GetObjectURL(ctx, key)
-	if err != nil {
-		return "", fmt.Errorf("cannot get image URL for %s: %w", key, err)
+	if requireUEFI || arch == "ARM64" {
+		properties["hw_firmware_type"] = "uefi"
 	}
-	ctx = log.WithValues(ctx, "key", key)
 
 	environment := p.environment(region)
 
 	log.Info(ctx, "Creating image")
 	var img *images.Image
-	err = environment.retrier.Do(ctx, "create image", func(ctx context.Context) error {
+	err := environment.retrier.Do(ctx, "create image", func(ctx context.Context) error {
 		var inErr error
 		img, inErr = images.Create(ctx, environment.imagesClient, images.CreateOpts{
 			Name:            image,
@@ -473,14 +488,25 @@ func (p *openstack) createImage(ctx context.Context, region string, source Artif
 		return "", err
 	}
 	resilience.UpdateOperation(ctx, func(s *openstackOperationState) *openstackOperationState {
-		s.Image = img.ID
+		s.ID = img.ID
 		return s
 	})
-	ctx = log.WithValues(ctx, "imageID", img.ID)
+
+	return img.ID, nil
+}
+
+func (p *openstack) importImage(ctx context.Context, region string, source ArtifactSource, key, imageID string) error {
+	url, err := source.GetObjectURL(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot get image URL for %s: %w", key, err)
+	}
+	ctx = log.WithValues(ctx, "key", key)
+
+	environment := p.environment(region)
 
 	log.Debug(ctx, "Importing image")
-	err = environment.retrier.Do(ctx, "import image", func(ctx context.Context) error {
-		inErr := imageimport.Create(ctx, environment.imagesClient, img.ID, imageimport.CreateOpts{
+	return environment.retrier.Do(ctx, "import image", func(ctx context.Context) error {
+		inErr := imageimport.Create(ctx, environment.imagesClient, imageID, imageimport.CreateOpts{
 			Name: imageimport.WebDownloadMethod,
 			URI:  url,
 		}).ExtractErr()
@@ -490,11 +516,6 @@ func (p *openstack) createImage(ctx context.Context, region string, source Artif
 
 		return nil
 	})
-	if err != nil {
-		return "", err
-	}
-
-	return img.ID, nil
 }
 
 func (p *openstack) waitForImage(ctx context.Context, imageID, region string) error {
@@ -508,7 +529,7 @@ func (p *openstack) waitForImage(ctx context.Context, imageID, region string) er
 				var inInErr error
 				img, inInErr = images.Get(ctx, environment.imagesClient, imageID).Extract()
 				if inInErr != nil {
-					return fmt.Errorf("cannot get image %s in region %s: %w", imageID, region, inInErr)
+					return fmt.Errorf("cannot get image ID %s in region %s: %w", imageID, region, inInErr)
 				}
 
 				return nil
@@ -520,7 +541,7 @@ func (p *openstack) waitForImage(ctx context.Context, imageID, region string) er
 
 			if status != images.ImageStatusActive {
 				if status != images.ImageStatusQueued && status != images.ImageStatusSaving && status != images.ImageStatusImporting {
-					return fmt.Errorf("image %s in region %s has status %s", imageID, region, status)
+					return fmt.Errorf("image ID %s in region %s has status %s", imageID, region, status)
 				}
 
 				select {
@@ -596,7 +617,7 @@ func (p *openstack) Unpublish(ctx context.Context, manifest *gardenlinux.Manifes
 	removeImages := concurrency.NewActivity(ctx)
 	for _, img := range pubOut.Images {
 		if p.environment(img.Region) == nil {
-			return fmt.Errorf("image %s in unknown region %s", img.ID, img.Region)
+			return fmt.Errorf("image ID %s in unknown region %s", img.ID, img.Region)
 		}
 
 		removeImages.Go(func(ctx context.Context) error {
@@ -604,7 +625,7 @@ func (p *openstack) Unpublish(ctx context.Context, manifest *gardenlinux.Manifes
 
 			inErr := p.deleteImage(ctx, img.ID, img.Region, steamroll)
 			if inErr != nil {
-				return fmt.Errorf("cannot delete image %s in region %s: %w", img.ID, img.Region, inErr)
+				return fmt.Errorf("cannot delete image ID %s in region %s: %w", img.ID, img.Region, inErr)
 			}
 
 			return nil
@@ -664,13 +685,13 @@ func (p *openstack) Rollback(ctx context.Context, operations map[string]resilien
 			continue
 		}
 
-		if state.Image != "" {
+		if state.ID != "" {
 			rollbackTasks.Go(func(ctx context.Context) error {
-				ctx = log.WithValues(ctx, "region", state.Region, "image", state.Image)
+				ctx = log.WithValues(ctx, "region", state.Region, "imageID", state.ID)
 
-				inErr := p.deleteImage(ctx, state.Image, state.Region, true)
+				inErr := p.deleteImage(ctx, state.ID, state.Region, true)
 				if inErr != nil {
-					return fmt.Errorf("cannot delete image %s in region %s: %w", state.Image, state.Region, inErr)
+					return fmt.Errorf("cannot delete image ID %s in region %s: %w", state.ID, state.Region, inErr)
 				}
 
 				return nil

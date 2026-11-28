@@ -37,19 +37,14 @@ const (
 
 //nolint:gochecknoinits // Required for automatic registration.
 func init() {
-	env.Clean("OSS_")
 	env.Clean("ALIBABA_")
+	env.Clean("DEBUG")
+	env.Clean("OSS_")
 
 	module.RegisterImpl(PublishingTargetCategory, "Aliyun", func(b *module.Base) PublishingTarget {
-		p := &aliyun{
+		return &aliyun{
 			base: b,
 		}
-		p.world.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-			return int(p.world.credsGen.Load())
-		}), guard.DelegatingTimeoutPolicy{})
-		p.world.ecsRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
-		p.world.imageRetrier = guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.NewCustomTimeoutPolicy(aliyunImageWaitTimeout))
-		return p
 	})
 }
 
@@ -82,11 +77,13 @@ type aliyun struct {
 type aliyunEnvironment struct {
 	credentialsProvider aliyunCredentialsProvider
 	credsGen            atomic.Int64
-	retrier             guard.Retrier
-	ecsRetrier          guard.Retrier
-	imageRetrier        guard.Retrier
-	ossClient           *oss.Client
-	ecsClients          map[string]*client.Client
+
+	retrier      guard.Retrier
+	ecsRetrier   guard.Retrier
+	imageRetrier guard.Retrier
+
+	ossClient  *oss.Client
+	ecsClients map[string]*client.Client
 }
 
 type aliyunPublishingConfig struct {
@@ -106,7 +103,7 @@ func (p *aliyun) isConfigured() bool {
 type aliyunOperationState struct {
 	Region string `json:"region,omitzero"`
 	Blob   string `json:"blob,omitzero"`
-	Image  string `json:"image,omitzero"`
+	ID     string `json:"id,omitzero"`
 	Public bool   `json:"public,omitzero"`
 }
 
@@ -294,6 +291,19 @@ func (*aliyun) imageName(flavor, version, committish string) string {
 	return fmt.Sprintf("gardenlinux-%s-%s-%.8s", flavor, version, committish)
 }
 
+func (*aliyun) architecture(arch gardenlinux.Architecture) (string, error) {
+	switch arch {
+	case gardenlinux.ArchitectureAMD64:
+		return "x86_64", nil
+
+	case gardenlinux.ArchitectureARM64:
+		return "arm64", nil
+
+	default:
+		return "", fmt.Errorf("unknown architecture %s", arch)
+	}
+}
+
 func (p *aliyun) Destinations(manifest *gardenlinux.Manifest) []Destination {
 	if manifest.Platform != "ali" {
 		return nil
@@ -351,8 +361,13 @@ func (p *aliyun) Publish(ctx context.Context, flavor string, manifest *gardenlin
 	if err != nil {
 		return nil, fmt.Errorf("missing image: %w", err)
 	}
+	var arch string
+	arch, err = p.architecture(manifest.Architecture)
+	if err != nil {
+		return nil, fmt.Errorf("invalid manifest %s: %w", flavor, err)
+	}
 	region := p.pubCfg.Region
-	ctx = log.WithValues(ctx, "image", image, "architecture", manifest.Architecture, "source", p.pubCfg.Source)
+	ctx = log.WithValues(ctx, "image", image, "architecture", arch, "source", p.pubCfg.Source)
 
 	ctx = resilience.BeginOperation(ctx, "publish/"+image+"/"+region, &aliyunOperationState{
 		Region: region,
@@ -364,7 +379,7 @@ func (p *aliyun) Publish(ctx context.Context, flavor string, manifest *gardenlin
 	}
 
 	var imageID string
-	imageID, err = p.importImage(ctx, blob, image)
+	imageID, err = p.importImage(ctx, blob, image, arch, manifest.RequireUEFI)
 	if err != nil {
 		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot import image %s from blob %s: %w", image, blob, err))
 	}
@@ -501,14 +516,21 @@ func (p *aliyun) uploadBlob(ctx context.Context, source ArtifactSource, key, ima
 	return ossKey, nil
 }
 
-func (p *aliyun) importImage(ctx context.Context, blob, image string) (string, error) {
+func (p *aliyun) importImage(ctx context.Context, blob, image, arch string, requireUEFI bool) (string, error) {
 	ctx = log.WithValues(ctx, "blob", blob, "region", p.pubCfg.Region)
+
+	var bootMode *string
+	if requireUEFI || arch == "arm64" {
+		bootMode = new("UEFI")
+	}
 
 	log.Info(ctx, "Importing image")
 	var r *client.ImportImageResponse
 	err := p.environment().ecsRetrier.Do(ctx, "import image", func(_ context.Context) error {
 		var inErr error
 		r, inErr = p.environment().ecsClients[p.pubCfg.Region].ImportImageWithOptions(&client.ImportImageRequest{
+			Architecture: &arch,
+			BootMode:     bootMode,
 			DiskDeviceMapping: []*client.ImportImageRequestDiskDeviceMapping{
 				{
 					DiskImageSize: new(int32(20)),
@@ -543,7 +565,7 @@ func (p *aliyun) importImage(ctx context.Context, blob, image string) (string, e
 	}
 	imageID := *r.Body.ImageId
 	resilience.UpdateOperation(ctx, func(s *aliyunOperationState) *aliyunOperationState {
-		s.Image = imageID
+		s.ID = imageID
 		return s
 	})
 	ctx = log.WithValues(ctx, "imageID", imageID)
@@ -614,7 +636,7 @@ func (p *aliyun) copyImage(ctx context.Context, image, imageID, region, toRegion
 	}
 	toImageID := *r.Body.ImageId
 	resilience.UpdateOperation(ctx, func(s *aliyunOperationState) *aliyunOperationState {
-		s.Image = toImageID
+		s.ID = toImageID
 		return s
 	})
 
@@ -778,11 +800,11 @@ func (p *aliyun) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest, 
 	removeImages := concurrency.NewActivity(ctx)
 	for _, img := range pubOut.Images {
 		removeImages.Go(func(ctx context.Context) error {
-			ctx = log.WithValues(ctx, "image", img.ID, "region", img.Region)
+			ctx = log.WithValues(ctx, "imageID", img.ID, "region", img.Region)
 
 			inErr := p.unpublishAndDeleteImage(ctx, img.ID, img.Region, steamroll)
 			if inErr != nil {
-				return fmt.Errorf("cannot delete image %s in region %s: %w", img.ID, img.Region, inErr)
+				return fmt.Errorf("cannot delete image ID %s in region %s: %w", img.ID, img.Region, inErr)
 			}
 
 			return nil
@@ -941,20 +963,20 @@ func (p *aliyun) Rollback(ctx context.Context, operations map[string]resilience.
 			})
 		}
 
-		if state.Image != "" {
+		if state.ID != "" {
 			rollbackTasks.Go(func(ctx context.Context) error {
-				ctx = log.WithValues(ctx, "region", state.Region, "image", state.Image)
+				ctx = log.WithValues(ctx, "region", state.Region, "imageID", state.ID)
 
 				if state.Public {
-					inErr := p.makePublic(ctx, state.Image, state.Region, false, true)
+					inErr := p.makePublic(ctx, state.ID, state.Region, false, true)
 					if inErr != nil {
-						return fmt.Errorf("cannot make image %s in region %s not public: %w", state.Image, state.Region, inErr)
+						return fmt.Errorf("cannot make image ID %s in region %s not public: %w", state.ID, state.Region, inErr)
 					}
 				}
 
-				inErr := p.deleteImage(ctx, state.Image, state.Region, true)
+				inErr := p.deleteImage(ctx, state.ID, state.Region, true)
 				if inErr != nil {
-					return fmt.Errorf("cannot delete image %s in region %s: %w", state.Image, state.Region, inErr)
+					return fmt.Errorf("cannot delete image ID %s in region %s: %w", state.ID, state.Region, inErr)
 				}
 
 				return nil
@@ -986,6 +1008,13 @@ func (p *aliyun) Configure(rawCfg map[string]any) error {
 			return fmt.Errorf("region %s missing from list of regions", p.pubCfg.Region)
 		}
 	}
+
+	environment := p.environment()
+	environment.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+		return int(environment.credsGen.Load())
+	}), guard.DelegatingTimeoutPolicy{})
+	environment.ecsRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
+	environment.imageRetrier = guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.NewCustomTimeoutPolicy(aliyunImageWaitTimeout))
 
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
 	if err != nil {

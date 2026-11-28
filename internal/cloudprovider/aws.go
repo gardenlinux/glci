@@ -51,26 +51,15 @@ func init() {
 	env.Clean("_X_AMZN_")
 
 	module.RegisterImpl(ArtifactSourceCategory, "AWS", func(b *module.Base) ArtifactSource {
-		p := &awsSource{
+		return &awsSource{
 			base: b,
 		}
-		p.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-			return int(p.credsGen.Load())
-		}), guard.DelegatingTimeoutPolicy{})
-		return p
 	})
 
 	module.RegisterImpl(PublishingTargetCategory, "AWS", func(b *module.Base) PublishingTarget {
-		p := &awsTarget{
+		return &awsTarget{
 			base: b,
 		}
-		p.world.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-			return int(p.world.credsGen.Load())
-		}), guard.DelegatingTimeoutPolicy{})
-		p.china.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-			return int(p.china.credsGen.Load())
-		}), guard.DelegatingTimeoutPolicy{})
-		return p
 	})
 }
 
@@ -128,9 +117,11 @@ type awsTarget struct {
 type awsEnvironment struct {
 	credentialsProvider awsCredentialsProvider
 	credsGen            atomic.Int64
-	retrier             guard.Retrier
-	ec2Client           *ec2.Client
-	regions             []string
+
+	retrier guard.Retrier
+
+	ec2Client *ec2.Client
+	regions   []string
 }
 
 type awsSourceConfig struct {
@@ -166,7 +157,7 @@ type awsOperationState struct {
 	Region   string `json:"region,omitzero"`
 	Import   string `json:"import,omitzero"`
 	Snapshot string `json:"snapshot,omitzero"`
-	Image    string `json:"image,omitzero"`
+	ID       string `json:"id,omitzero"`
 }
 
 type awsPublishingOutput struct {
@@ -377,8 +368,10 @@ func (*awsTarget) architecture(arch gardenlinux.Architecture) (ec2types.Architec
 	switch arch {
 	case gardenlinux.ArchitectureAMD64:
 		return ec2types.ArchitectureValuesX8664, nil
+
 	case gardenlinux.ArchitectureARM64:
 		return ec2types.ArchitectureValuesArm64, nil
+
 	default:
 		return "", fmt.Errorf("unknown architecture %s", arch)
 	}
@@ -1507,7 +1500,7 @@ func (p *awsTarget) registerImage(ctx context.Context, snapshot, image string, a
 		RootDeviceName:     new("/dev/xvda"),
 		VirtualizationType: new("hvm"),
 	}
-	if requireUEFI {
+	if requireUEFI || arch == ec2types.ArchitectureValuesArm64 {
 		params.BootMode = ec2types.BootModeValuesUefi
 	}
 	if uefiData != nil {
@@ -1536,7 +1529,7 @@ func (p *awsTarget) registerImage(ctx context.Context, snapshot, image string, a
 	imageID := *r.ImageId
 	resilience.UpdateOperation(ctx, func(s *awsOperationState) *awsOperationState {
 		s.Snapshot = ""
-		s.Image = imageID
+		s.ID = imageID
 		return s
 	})
 
@@ -1568,7 +1561,7 @@ func (p *awsTarget) copyImage(ctx context.Context, image, imageID, region, toReg
 	}
 	toImageID := *r.ImageId
 	resilience.UpdateOperation(ctx, func(s *awsOperationState) *awsOperationState {
-		s.Image = toImageID
+		s.ID = toImageID
 		return s
 	})
 
@@ -1697,7 +1690,7 @@ func (p *awsTarget) Unpublish(ctx context.Context, manifest *gardenlinux.Manifes
 
 			inErr := p.deregisterImage(lctx, img.ID, img.Region, steamroll, china)
 			if inErr != nil {
-				return fmt.Errorf("cannot deregister image %s in region %s: %w", img.ID, img.Region, inErr)
+				return fmt.Errorf("cannot deregister image ID %s in region %s: %w", img.ID, img.Region, inErr)
 			}
 
 			return nil
@@ -1796,13 +1789,13 @@ func (p *awsTarget) Rollback(ctx context.Context, operations map[string]resilien
 			})
 		}
 
-		if state.Image != "" {
+		if state.ID != "" {
 			rollbackTasks.Go(func(ctx context.Context) error {
-				ctx = log.WithValues(ctx, "region", state.Region, "image", state.Image)
+				ctx = log.WithValues(ctx, "region", state.Region, "imageID", state.ID)
 
-				inErr := p.deregisterImage(ctx, state.Image, state.Region, true, state.China)
+				inErr := p.deregisterImage(ctx, state.ID, state.Region, true, state.China)
 				if inErr != nil {
-					return fmt.Errorf("cannot delete image %s in region %s: %w", state.Image, state.Region, inErr)
+					return fmt.Errorf("cannot delete image ID %s in region %s: %w", state.ID, state.Region, inErr)
 				}
 
 				return nil
@@ -1911,6 +1904,10 @@ func (p *awsSource) Configure(rawCfg map[string]any) error {
 		return errors.New("missing bucket")
 	}
 
+	p.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+		return int(p.credsGen.Load())
+	}), guard.DelegatingTimeoutPolicy{})
+
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
@@ -1981,6 +1978,18 @@ func (p *awsTarget) Configure(rawCfg map[string]any) error {
 		}
 
 		p.enableChina = true
+	}
+
+	worldEnv := p.environment(false)
+	worldEnv.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+		return int(worldEnv.credsGen.Load())
+	}), guard.DelegatingTimeoutPolicy{})
+
+	if p.enableChina {
+		chinaEnv := p.environment(true)
+		chinaEnv.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+			return int(chinaEnv.credsGen.Load())
+		}), guard.DelegatingTimeoutPolicy{})
 	}
 
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
