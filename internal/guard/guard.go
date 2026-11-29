@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math/rand/v2"
+	"net"
 	"sync"
 	"time"
 
@@ -329,6 +330,50 @@ func NewCustomTimeoutPolicy(timeout time.Duration) CustomTimeoutPolicy {
 // Timeout bounds an operation by the given timeout.
 func (p CustomTimeoutPolicy) Timeout() time.Duration {
 	return p.timeout
+}
+
+// TimeoutDialContext wraps a dial function so every connection it returns fails a read or write that makes no progress for timeout.
+func TimeoutDialContext(dial func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration,
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if timeout <= 0 {
+		return dial
+	}
+
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+
+		return &timeoutConn{
+			Conn:    conn,
+			timeout: timeout,
+		}, nil
+	}
+}
+
+type timeoutConn struct {
+	net.Conn
+
+	timeout time.Duration
+}
+
+func (c *timeoutConn) Read(p []byte) (int, error) {
+	err := c.SetReadDeadline(time.Now().Add(c.timeout))
+	if err != nil {
+		return 0, fmt.Errorf("cannot set read deadline: %w", err)
+	}
+
+	return c.Conn.Read(p)
+}
+
+func (c *timeoutConn) Write(p []byte) (int, error) {
+	err := c.SetWriteDeadline(time.Now().Add(c.timeout))
+	if err != nil {
+		return 0, fmt.Errorf("cannot set write deadline: %w", err)
+	}
+
+	return c.Conn.Write(p)
 }
 
 // ContentSource is a source that Content can be opened from.
