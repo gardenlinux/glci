@@ -35,6 +35,8 @@ require (
 	github.com/rs/zerolog v1.35.1
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
+	github.com/stackitcloud/stackit-sdk-go/core v0.27.1
+	github.com/stackitcloud/stackit-sdk-go/services/iaas v1.15.0
 	github.com/wandb/parallel v0.2.3
 	golang.org/x/oauth2 v0.38.0
 	google.golang.org/api v0.317.0
