@@ -215,6 +215,9 @@ func parseOCICredentials(credsType string, rawCreds map[string]any) (ociCredenti
 		if err != nil {
 			return ociCredentials{}, err
 		}
+		if gcpCreds.Token == "" {
+			return ociCredentials{}, errors.New("invalid credentials: missing token")
+		}
 
 		creds.Username = "oauth2accesstoken"
 		creds.Password = gcpCreds.Token
@@ -223,6 +226,12 @@ func parseOCICredentials(credsType string, rawCreds map[string]any) (ociCredenti
 		err := parseCredentials(rawCreds, &creds)
 		if err != nil {
 			return ociCredentials{}, err
+		}
+		switch {
+		case creds.Username == "":
+			return ociCredentials{}, errors.New("invalid credentials: missing username")
+		case creds.Password == "":
+			return ociCredentials{}, errors.New("invalid credentials: missing password")
 		}
 
 	default:

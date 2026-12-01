@@ -142,6 +142,14 @@ func (p *openstack) applyCredentials(ctx context.Context, region string, rawCred
 	if err != nil {
 		return err
 	}
+	switch {
+	case creds.AuthURL == "":
+		return errors.New("invalid credentials: missing auth URL")
+	case creds.ApplicationCredentialID == "":
+		return errors.New("invalid credentials: missing application credential ID")
+	case creds.ApplicationCredentialSecret == "":
+		return errors.New("invalid credentials: missing application credential secret")
+	}
 
 	environment := p.environment(region)
 	environment.credentialsHandle.credentials.Store(&creds)

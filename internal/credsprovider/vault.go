@@ -729,7 +729,7 @@ func (*vault) secretKeys(id CredsID) []string {
 		}
 	case "StackIT":
 		return []string{
-			fmt.Sprintf("se-stackit-%s/data/application", id.Config),
+			fmt.Sprintf("se-stackit-%s/data/user", id.Config),
 		}
 	default:
 		return nil
