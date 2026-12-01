@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/stackitcloud/stackit-sdk-go/core/auth"
 	"github.com/stackitcloud/stackit-sdk-go/core/config"
 	"github.com/stackitcloud/stackit-sdk-go/core/oapierror"
 	iaas "github.com/stackitcloud/stackit-sdk-go/services/iaas/v1api"
@@ -68,14 +69,13 @@ type stackit struct {
 type stackitPublishingConfig struct {
 	Source  string   `mapstructure:"source"`
 	Config  string   `mapstructure:"config"`
-	Project string   `mapstructure:"project"`
 	Regions []string `mapstructure:"regions"`
-	Test    bool     `mapstructure:"test,omitzero"` // FIXME Do we have one account or also a test account?
+	Test    bool     `mapstructure:"test,omitzero"`
 }
 
 type stackitEnvironment struct {
-	credentialsHandle stackitCredentialsHandle
-	credsGen          atomic.Int64
+	roundTripper stackitRoundTripper
+	credsGen     atomic.Int64
 
 	retrier       guard.Retrier
 	uploadRetrier guard.Retrier
@@ -116,28 +116,39 @@ type stackitPublishedImage struct {
 }
 
 type stackitCredentials struct {
-	Token string `mapstructure:"token"`
+	ProjectID         string `mapstructure:"project_id"`
+	ServiceAccountKey string `mapstructure:"service_account_key"`
 }
 
-type stackitCredentialsHandle struct {
-	credentials atomic.Pointer[stackitCredentials]
+type stackitRoundTripper struct {
+	auth atomic.Pointer[stackitAuth]
 }
 
-type stackitAuthTransport struct {
-	credentialsHandle *stackitCredentialsHandle
-	base              http.RoundTripper
-}
-
-func (t *stackitAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	creds := t.credentialsHandle.credentials.Load()
-	if creds == nil {
+func (t *stackitRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	a := t.auth.Load()
+	if a == nil {
 		return nil, errors.New("credentials not set")
 	}
 
-	req = req.Clone(req.Context())
-	req.Header.Set("Authorization", "Bearer "+creds.Token)
+	return a.RoundTrip(req)
+}
 
-	return t.base.RoundTrip(req)
+func (t *stackitRoundTripper) projectID() string {
+	a := t.auth.Load()
+	if a == nil {
+		return ""
+	}
+
+	return a.projectID
+}
+
+type stackitAuth struct {
+	projectID string
+	transport http.RoundTripper
+}
+
+func (a *stackitAuth) RoundTrip(req *http.Request) (*http.Response, error) {
+	return a.transport.RoundTrip(req)
 }
 
 func (p *stackit) applyCredentials(_ context.Context, rawCreds map[string]any) error {
@@ -146,24 +157,40 @@ func (p *stackit) applyCredentials(_ context.Context, rawCreds map[string]any) e
 	if err != nil {
 		return err
 	}
+	switch {
+	case creds.ProjectID == "":
+		return errors.New("invalid credentials: missing project ID")
+	case creds.ServiceAccountKey == "":
+		return errors.New("invalid credentials: missing service account key")
+	}
 
 	environment := p.environment()
-	environment.credentialsHandle.credentials.Store(&creds)
-	environment.credsGen.Add(1)
-
-	if environment.uploadClient != nil && len(environment.clients) > 0 {
-		return nil
-	}
 
 	var transport http.RoundTripper
 	transport, err = newRetryTransport()
 	if err != nil {
+		return err
+	}
+
+	var authTransport http.RoundTripper
+	authTransport, err = auth.KeyAuth(&config.Configuration{
+		ServiceAccountKey: creds.ServiceAccountKey,
+		HTTPClient: &http.Client{
+			Transport: transport,
+		},
+	})
+	if err != nil {
 		return fmt.Errorf("cannot create transport: %w", err)
 	}
 
-	authTransport := &stackitAuthTransport{
-		credentialsHandle: &environment.credentialsHandle,
-		base:              transport,
+	environment.roundTripper.auth.Store(&stackitAuth{
+		projectID: creds.ProjectID,
+		transport: authTransport,
+	})
+	environment.credsGen.Add(1)
+
+	if environment.uploadClient != nil && len(environment.clients) > 0 {
+		return nil
 	}
 
 	uploadClient := &http.Client{
@@ -173,7 +200,8 @@ func (p *stackit) applyCredentials(_ context.Context, rawCreds map[string]any) e
 	clients := make(map[string]*iaas.APIClient, len(p.pubCfg.Regions))
 	for _, region := range p.pubCfg.Regions {
 		var client *iaas.APIClient
-		client, err = iaas.NewAPIClient(config.WithCustomAuth(authTransport), config.WithRegion(region))
+		client, err = iaas.NewAPIClient(config.WithCustomAuth(&environment.roundTripper),
+			config.WithEndpoint(fmt.Sprintf("https://iaas.api.%s.stackit.cloud", region)))
 		if err != nil {
 			return fmt.Errorf("cannot create client for region %s: %w", region, err)
 		}
@@ -275,7 +303,8 @@ func (p *stackit) Publish(ctx context.Context, flavor string, manifest *gardenli
 		return nil, fmt.Errorf("invalid manifest %s: %w", flavor, err)
 	}
 
-	ctx = log.WithValues(ctx, "image", image, "architecture", arch, "source", p.pubCfg.Source, "project", p.pubCfg.Project)
+	ctx = log.WithValues(ctx, "image", image, "architecture", arch, "source", p.pubCfg.Source, "project",
+		p.environment().roundTripper.projectID())
 
 	outImages := make(map[string]string, len(p.environment().clients))
 	publishImages := concurrency.NewActivitySync(ctx)
@@ -353,7 +382,8 @@ func (p *stackit) createImage(ctx context.Context, region, image, arch string, r
 	var r *iaas.ImageCreateResponse
 	err := p.environment().retrier.Do(ctx, "create image", func(ctx context.Context) error {
 		var inErr error
-		r, inErr = p.environment().clients[region].DefaultAPI.CreateImage(ctx, p.pubCfg.Project).CreateImagePayload(payload).Execute()
+		r, inErr = p.environment().clients[region].DefaultAPI.CreateImage(ctx,
+			p.environment().roundTripper.projectID()).CreateImagePayload(payload).Execute()
 		if inErr != nil {
 			return fmt.Errorf("cannot create image: %w", inErr)
 		}
@@ -445,7 +475,8 @@ func (p *stackit) waitForImage(ctx context.Context, region, imageID string) erro
 			var img *iaas.Image
 			inErr := p.environment().retrier.Do(ctx, "get image", func(ctx context.Context) error {
 				var inInErr error
-				img, inInErr = p.environment().clients[region].DefaultAPI.GetImage(ctx, p.pubCfg.Project, imageID).Execute()
+				img, inInErr = p.environment().clients[region].DefaultAPI.GetImage(ctx, p.environment().roundTripper.projectID(),
+					imageID).Execute()
 				if inInErr != nil {
 					return fmt.Errorf("cannot get image ID %s in region %s: %w", imageID, region, inInErr)
 				}
@@ -555,7 +586,7 @@ func (p *stackit) deleteImage(ctx context.Context, region, id string, steamroll 
 
 	log.Info(ctx, "Deleting image")
 	err := p.environment().retrier.Do(ctx, "delete image", func(ctx context.Context) error {
-		inErr := p.environment().clients[region].DefaultAPI.DeleteImage(ctx, p.pubCfg.Project, id).Execute()
+		inErr := p.environment().clients[region].DefaultAPI.DeleteImage(ctx, p.environment().roundTripper.projectID(), id).Execute()
 		if inErr != nil {
 			return fmt.Errorf("cannot delete image: %w", inErr)
 		}
@@ -627,8 +658,6 @@ func (p *stackit) Configure(rawCfg map[string]any) error {
 		return errors.New("missing source")
 	case p.pubCfg.Config == "":
 		return errors.New("missing config")
-	case p.pubCfg.Project == "":
-		return errors.New("missing project")
 	case len(p.pubCfg.Regions) == 0:
 		return errors.New("missing regions")
 	}

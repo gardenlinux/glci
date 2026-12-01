@@ -95,6 +95,7 @@ type azureEnvironment struct {
 	storageRetrier  guard.Retrier
 	storageClient   *azblob.Client
 
+	subscriptionID                      string
 	subscriptionsClient                 *armsubscriptions.Client
 	imagesClient                        *armcompute.ImagesClient
 	galleryImagesClient                 *armcompute.GalleryImagesClient
@@ -190,6 +191,12 @@ func (p *azure) applyStorageCredentials(_ context.Context, rawCreds map[string]a
 	if err != nil {
 		return err
 	}
+	switch {
+	case creds.AccessKey == "":
+		return errors.New("invalid credentials: missing access key")
+	case creds.StorageAccount == "":
+		return errors.New("invalid credentials: missing storage account")
+	}
 
 	environment := p.environment(china)
 	if environment.storageCreds == nil {
@@ -240,8 +247,22 @@ func (p *azure) applyCredentials(ctx context.Context, rawCreds map[string]any, c
 	if err != nil {
 		return err
 	}
+	switch {
+	case creds.TenantID == "":
+		return errors.New("invalid credentials: missing tenant ID")
+	case creds.SubscriptionID == "":
+		return errors.New("invalid credentials: missing subscription ID")
+	case creds.ClientID == "":
+		return errors.New("invalid credentials: missing client ID")
+	case creds.ClientSecret == "":
+		return errors.New("invalid credentials: missing client secret")
+	}
 
 	environment := p.environment(china)
+	if environment.subscriptionID != "" && environment.subscriptionID != creds.SubscriptionID {
+		return fmt.Errorf("invalid subscription ID: expected %q, got %q", environment.subscriptionID, creds.SubscriptionID)
+	}
+
 	region := p.pubCfg.Region
 	configuredRegions := p.pubCfg.Regions
 	if china {
@@ -325,6 +346,7 @@ func (p *azure) applyCredentials(ctx context.Context, rawCreds map[string]any, c
 		return fmt.Errorf("region %s not available", region)
 	}
 
+	environment.subscriptionID = creds.SubscriptionID
 	environment.subscriptionsClient = subscriptionsClient
 	environment.imagesClient = imagesClient
 	environment.galleryImagesClient = galleryImagesClient

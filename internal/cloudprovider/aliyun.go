@@ -168,6 +168,14 @@ func (p *aliyun) applyCredentials(ctx context.Context, rawCreds map[string]any) 
 	if err != nil {
 		return err
 	}
+	switch {
+	case creds.AccessKey == "":
+		return errors.New("invalid credentials: missing access key")
+	case creds.SecretKey == "":
+		return errors.New("invalid credentials: missing secret key")
+	case creds.SecurityToken == "":
+		return errors.New("invalid credentials: missing security token")
+	}
 
 	environment := p.environment()
 	environment.credentialsProvider.credentials.Store(&creds)

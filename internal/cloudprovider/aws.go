@@ -201,6 +201,14 @@ func (p *awsSource) applyCredentials(ctx context.Context, rawCreds map[string]an
 	if err != nil {
 		return err
 	}
+	switch {
+	case creds.AccessKey == "":
+		return errors.New("invalid credentials: missing access key")
+	case creds.SecretKey == "":
+		return errors.New("invalid credentials: missing secret key")
+	case creds.SessionToken == "":
+		return errors.New("invalid credentials: missing session token")
+	}
 
 	p.credentialsProvider.credentials.Store(&creds)
 	p.credsGen.Add(1)
@@ -237,6 +245,14 @@ func (p *awsTarget) applyCredentials(ctx context.Context, rawCreds map[string]an
 	err := parseCredentials(rawCreds, &creds)
 	if err != nil {
 		return err
+	}
+	switch {
+	case creds.AccessKey == "":
+		return errors.New("invalid credentials: missing access key")
+	case creds.SecretKey == "":
+		return errors.New("invalid credentials: missing secret key")
+	case creds.SessionToken == "":
+		return errors.New("invalid credentials: missing session token")
 	}
 
 	environment := p.environment(china)

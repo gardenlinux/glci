@@ -100,7 +100,6 @@ type gcpEnvironment struct {
 	storageClient          *storage.Client
 	imagesClient           *compute.ImagesClient
 	globalOperationsClient *compute.GlobalOperationsClient
-	accessID               string
 }
 
 type gcpPublishingConfig struct {
@@ -146,11 +145,26 @@ func (p *gcpTokenSource) Token() (*oauth2.Token, error) {
 	}, nil
 }
 
+func (p *gcpTokenSource) serviceAccountEmail() (string, error) {
+	creds := p.credentials.Load()
+	if creds == nil {
+		return "", errors.New("credentials not set")
+	}
+
+	return creds.ServiceAccountEmail, nil
+}
+
 func (p *gcp) applyCredentials(ctx context.Context, rawCreds map[string]any) error {
 	var creds gcpCredentials
 	err := parseCredentials(rawCreds, &creds)
 	if err != nil {
 		return err
+	}
+	switch {
+	case creds.ServiceAccountEmail == "":
+		return errors.New("invalid credentials: missing service account email")
+	case creds.Token == "":
+		return errors.New("invalid credentials: missing token")
 	}
 
 	environment := p.environment()
@@ -215,7 +229,6 @@ func (p *gcp) applyCredentials(ctx context.Context, rawCreds map[string]any) err
 	environment.storageClient = storageClient
 	environment.imagesClient = imagesClient
 	environment.globalOperationsClient = globalOperationsClient
-	environment.accessID = creds.ServiceAccountEmail
 
 	success = true
 	return nil
@@ -474,9 +487,13 @@ func (p *gcp) uploadBlob(ctx context.Context, source ArtifactSource, key, image 
 
 	var url string
 	err = p.environment().retrier.Do(ctx, "sign url", func(_ context.Context) error {
-		var inErr error
+		accessID, inErr := p.environment().tokenSource.serviceAccountEmail()
+		if inErr != nil {
+			return fmt.Errorf("cannot get service account email: %w", inErr)
+		}
+
 		url, inErr = bucket.SignedURL(blob, &storage.SignedURLOptions{
-			GoogleAccessID: p.environment().accessID,
+			GoogleAccessID: accessID,
 			Method:         "GET",
 			Expires:        time.Now().Add(time.Hour * 7),
 			Scheme:         storage.SigningSchemeV4,

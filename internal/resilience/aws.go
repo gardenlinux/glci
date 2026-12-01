@@ -97,6 +97,14 @@ func (p *aws) applyCredentials(ctx context.Context, rawCreds map[string]any) err
 	if err != nil {
 		return err
 	}
+	switch {
+	case creds.AccessKey == "":
+		return errors.New("invalid credentials: missing access key")
+	case creds.SecretKey == "":
+		return errors.New("invalid credentials: missing secret key")
+	case creds.SessionToken == "":
+		return errors.New("invalid credentials: missing session token")
+	}
 
 	p.credentialsProvider.credentials.Store(&creds)
 	p.credsGen.Add(1)
