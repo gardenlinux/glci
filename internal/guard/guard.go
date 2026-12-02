@@ -359,18 +359,18 @@ type timeoutConn struct {
 }
 
 func (c *timeoutConn) Read(p []byte) (int, error) {
-	err := c.SetReadDeadline(time.Now().Add(c.timeout))
+	err := c.SetDeadline(time.Now().Add(c.timeout))
 	if err != nil {
-		return 0, fmt.Errorf("cannot set read deadline: %w", err)
+		return 0, fmt.Errorf("cannot set deadline: %w", err)
 	}
 
 	return c.Conn.Read(p)
 }
 
 func (c *timeoutConn) Write(p []byte) (int, error) {
-	err := c.SetWriteDeadline(time.Now().Add(c.timeout))
+	err := c.SetDeadline(time.Now().Add(c.timeout))
 	if err != nil {
-		return 0, fmt.Errorf("cannot set write deadline: %w", err)
+		return 0, fmt.Errorf("cannot set deadline: %w", err)
 	}
 
 	return c.Conn.Write(p)
