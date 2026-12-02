@@ -12,7 +12,7 @@ import (
 	"github.com/stackitcloud/stackit-sdk-go/core/auth"
 	"github.com/stackitcloud/stackit-sdk-go/core/config"
 	"github.com/stackitcloud/stackit-sdk-go/core/oapierror"
-	iaas "github.com/stackitcloud/stackit-sdk-go/services/iaas/v1api"
+	iaas "github.com/stackitcloud/stackit-sdk-go/services/iaas/v2api"
 
 	"github.com/gardenlinux/glci/internal/concurrency"
 	"github.com/gardenlinux/glci/internal/credsprovider"
@@ -82,22 +82,13 @@ type stackitEnvironment struct {
 	imageRetrier  guard.Retrier
 
 	uploadClient *http.Client
-	clients      map[string]*iaas.APIClient
+	client       *iaas.APIClient
 }
 
 func (p *stackit) isConfigured() bool {
 	environment := p.environment()
-	if len(environment.clients) == 0 || environment.uploadClient == nil {
-		return false
-	}
 
-	for _, client := range environment.clients {
-		if client == nil {
-			return false
-		}
-	}
-
-	return true
+	return environment.client != nil && environment.uploadClient != nil
 }
 
 type stackitOperationState struct {
@@ -189,7 +180,7 @@ func (p *stackit) applyCredentials(_ context.Context, rawCreds map[string]any) e
 	})
 	environment.credsGen.Add(1)
 
-	if environment.uploadClient != nil && len(environment.clients) > 0 {
+	if environment.uploadClient != nil && environment.client != nil {
 		return nil
 	}
 
@@ -197,20 +188,14 @@ func (p *stackit) applyCredentials(_ context.Context, rawCreds map[string]any) e
 		Transport: transport,
 	}
 
-	clients := make(map[string]*iaas.APIClient, len(p.pubCfg.Regions))
-	for _, region := range p.pubCfg.Regions {
-		var client *iaas.APIClient
-		client, err = iaas.NewAPIClient(config.WithCustomAuth(&environment.roundTripper),
-			config.WithEndpoint(fmt.Sprintf("https://iaas.api.%s.stackit.cloud", region)))
-		if err != nil {
-			return fmt.Errorf("cannot create client for region %s: %w", region, err)
-		}
-
-		clients[region] = client
+	var client *iaas.APIClient
+	client, err = iaas.NewAPIClient(config.WithCustomAuth(&environment.roundTripper))
+	if err != nil {
+		return fmt.Errorf("cannot create client: %w", err)
 	}
 
 	environment.uploadClient = uploadClient
-	environment.clients = clients
+	environment.client = client
 
 	return nil
 }
@@ -306,7 +291,7 @@ func (p *stackit) Publish(ctx context.Context, flavor string, manifest *gardenli
 	ctx = log.WithValues(ctx, "image", image, "architecture", arch, "source", p.pubCfg.Source, "project",
 		p.environment().roundTripper.projectID())
 
-	outImages := make(map[string]string, len(p.environment().clients))
+	outImages := make(map[string]string, len(p.pubCfg.Regions))
 	publishImages := concurrency.NewActivitySync(ctx)
 	for _, region := range p.pubCfg.Regions {
 		publishImages.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
@@ -368,22 +353,19 @@ func (p *stackit) createImage(ctx context.Context, region, image, arch string, r
 	payload := iaas.CreateImagePayload{
 		Config: &iaas.ImageConfig{
 			Architecture: new(arch),
-			BootMenu:     new(false),
 			SecureBoot:   new(secureBoot),
 			Uefi:         uefi,
-			VirtioScsi:   new(true),
 		},
 		DiskFormat: "raw",
 		Name:       image,
-		Scope:      new("local"),
 	}
 
 	log.Info(ctx, "Creating image")
 	var r *iaas.ImageCreateResponse
 	err := p.environment().retrier.Do(ctx, "create image", func(ctx context.Context) error {
 		var inErr error
-		r, inErr = p.environment().clients[region].DefaultAPI.CreateImage(ctx,
-			p.environment().roundTripper.projectID()).CreateImagePayload(payload).Execute()
+		r, inErr = p.environment().client.DefaultAPI.CreateImage(ctx, p.environment().roundTripper.projectID(),
+			region).CreateImagePayload(payload).Execute()
 		if inErr != nil {
 			return fmt.Errorf("cannot create image: %w", inErr)
 		}
@@ -475,7 +457,7 @@ func (p *stackit) waitForImage(ctx context.Context, region, imageID string) erro
 			var img *iaas.Image
 			inErr := p.environment().retrier.Do(ctx, "get image", func(ctx context.Context) error {
 				var inInErr error
-				img, inInErr = p.environment().clients[region].DefaultAPI.GetImage(ctx, p.environment().roundTripper.projectID(),
+				img, inInErr = p.environment().client.DefaultAPI.GetImage(ctx, p.environment().roundTripper.projectID(), region,
 					imageID).Execute()
 				if inInErr != nil {
 					return fmt.Errorf("cannot get image ID %s in region %s: %w", imageID, region, inInErr)
@@ -561,10 +543,6 @@ func (p *stackit) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest,
 
 	removeImages := concurrency.NewActivity(ctx)
 	for _, img := range pubOut.Images {
-		if p.environment().clients[img.Region] == nil {
-			return fmt.Errorf("image ID %s is in unknown region %s", img.ID, img.Region)
-		}
-
 		removeImages.Go(func(ctx context.Context) error {
 			ctx = log.WithValues(ctx, "region", img.Region, "imageID", img.ID)
 
@@ -580,13 +558,9 @@ func (p *stackit) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest,
 }
 
 func (p *stackit) deleteImage(ctx context.Context, region, id string, steamroll bool) error {
-	if p.environment().clients[region] == nil {
-		return fmt.Errorf("unknown region %s", region)
-	}
-
 	log.Info(ctx, "Deleting image")
 	err := p.environment().retrier.Do(ctx, "delete image", func(ctx context.Context) error {
-		inErr := p.environment().clients[region].DefaultAPI.DeleteImage(ctx, p.environment().roundTripper.projectID(), id).Execute()
+		inErr := p.environment().client.DefaultAPI.DeleteImage(ctx, p.environment().roundTripper.projectID(), region, id).Execute()
 		if inErr != nil {
 			return fmt.Errorf("cannot delete image: %w", inErr)
 		}
