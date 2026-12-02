@@ -807,6 +807,10 @@ func (p *aliyun) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest, 
 
 	removeImages := concurrency.NewActivity(ctx)
 	for _, img := range pubOut.Images {
+		if p.environment().ecsClients[img.Region] == nil {
+			return fmt.Errorf("image ID %s in unknown region %s", img.ID, img.Region)
+		}
+
 		removeImages.Go(func(ctx context.Context) error {
 			ctx = log.WithValues(ctx, "imageID", img.ID, "region", img.Region)
 
@@ -974,6 +978,10 @@ func (p *aliyun) Rollback(ctx context.Context, operations map[string]resilience.
 		if state.ID != "" {
 			rollbackTasks.Go(func(ctx context.Context) error {
 				ctx = log.WithValues(ctx, "region", state.Region, "imageID", state.ID)
+
+				if p.environment().ecsClients[state.Region] == nil {
+					return fmt.Errorf("image ID %s in unknown region %s", state.ID, state.Region)
+				}
 
 				if state.Public {
 					inErr := p.makePublic(ctx, state.ID, state.Region, false, true)
