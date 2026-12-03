@@ -162,6 +162,12 @@ func (aliyunECSCredentialsProvider) GetProviderName() string {
 	return "GL"
 }
 
+type aliyunConnectionErrorRetryable struct{}
+
+func (aliyunConnectionErrorRetryable) IsErrorRetryable(err error) bool {
+	return guard.IsConnectionError(err)
+}
+
 func (p *aliyun) applyCredentials(ctx context.Context, rawCreds map[string]any) error {
 	var creds aliyunCredentials
 	err := parseCredentials(rawCreds, &creds)
@@ -191,6 +197,7 @@ func (p *aliyun) applyCredentials(ctx context.Context, rawCreds map[string]any) 
 			o.MaxAttempts = guard.Retries + 1
 			o.MaxBackoff = guard.RetryMaxDelay
 			o.BaseDelay = guard.RetryBaseDelay
+			o.ErrorRetryables = append(o.ErrorRetryables, aliyunConnectionErrorRetryable{})
 		})))
 
 	ecsCredential := credentials.FromCredentialsProvider("sts", aliyunECSCredentialsProvider{

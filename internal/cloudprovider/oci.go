@@ -1032,7 +1032,7 @@ func newRetryTransport() (*retry.Transport, error) {
 	transport := retry.NewTransport(t)
 	transport.Policy = func() retry.Policy {
 		return &retry.GenericPolicy{
-			Retryable: retry.DefaultPredicate,
+			Retryable: retryPredicate,
 			Backoff:   retry.DefaultBackoff,
 			MinWait:   guard.RetryBaseDelay,
 			MaxWait:   guard.RetryMaxDelay,
@@ -1041,4 +1041,12 @@ func newRetryTransport() (*retry.Transport, error) {
 	}
 
 	return transport, nil
+}
+
+func retryPredicate(resp *http.Response, err error) (bool, error) {
+	if guard.IsConnectionError(err) {
+		return true, nil
+	}
+
+	return retry.DefaultPredicate(resp, err)
 }

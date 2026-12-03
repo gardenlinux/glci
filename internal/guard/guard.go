@@ -10,6 +10,8 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -84,7 +86,7 @@ func (r Retrier) Do(ctx context.Context, operation string, run func(context.Cont
 		}
 
 		var proceed bool
-		proceed, ctxErr = r.decideAndWait(ctx, decider, err)
+		proceed, ctxErr = decideAndWait(ctx, decider, err)
 		if ctxErr != nil {
 			return ctxErr
 		}
@@ -109,23 +111,6 @@ func (r Retrier) run(ctx context.Context, run func(context.Context) error) error
 	return run(ctx)
 }
 
-func (Retrier) decideAndWait(ctx context.Context, decider RetryDecider, err error) (bool, error) {
-	pause, shouldRetry := decider.NextRetry(err)
-	if !shouldRetry {
-		return false, nil
-	}
-
-	timer := time.NewTimer(pause)
-	select {
-	case <-ctx.Done():
-		return false, ctx.Err()
-
-	case <-timer.C:
-	}
-
-	return true, nil
-}
-
 // CountingRetryPolicy retries a fixed number of times with an exponentially growing pause and a constant decorrelation jitter.
 type CountingRetryPolicy struct{}
 
@@ -145,15 +130,60 @@ func (d *countingRetryDecider) NextRetry(error) (time.Duration, bool) {
 	return countingBackoff(d.retry)
 }
 
-func countingBackoff(retry int) (time.Duration, bool) {
-	if retry > Retries {
+// ConnectionRetryPolicy restricts a wrapped policy to failures from before a request reached the server.
+type ConnectionRetryPolicy struct {
+	policy RetryPolicy
+}
+
+// NewConnectionRetryPolicy creates a ConnectionRetryPolicy wrapping the given policy.
+func NewConnectionRetryPolicy(policy RetryPolicy) ConnectionRetryPolicy {
+	return ConnectionRetryPolicy{
+		policy: policy,
+	}
+}
+
+// Begin starts a sequence that retries connection failures and declines every other error.
+func (p ConnectionRetryPolicy) Begin() RetryDecider {
+	return &connectionRetryDecider{
+		decider: p.policy.Begin(),
+	}
+}
+
+type connectionRetryDecider struct {
+	decider RetryDecider
+}
+
+// NextRetry declines unless the error is a connection failure, then delegates to the wrapped decider.
+func (d *connectionRetryDecider) NextRetry(err error) (time.Duration, bool) {
+	if !IsConnectionError(err) {
 		return 0, false
 	}
 
-	backoff := min(RetryBaseDelay<<(retry-1), RetryMaxDelay)
+	return d.decider.NextRetry(err)
+}
 
-	//nolint:gosec // Jitter is decorrelation noise and is not security-sensitive, predictability is harmless.
-	return max(backoff+rand.N(retryJitter*2+1)-retryJitter, RetryBaseDelay), true
+// IsConnectionError reports whether err occurred while establishing the connection, before any request reached the server.
+func IsConnectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	_, ok := errors.AsType[*net.DNSError](err)
+	if ok {
+		return true
+	}
+
+	var opErr *net.OpError
+	opErr, ok = errors.AsType[*net.OpError](err)
+	if ok && opErr.Op == "dial" {
+		return true
+	}
+
+	if strings.HasSuffix(err.Error(), "net/http: TLS handshake timeout") {
+		return true
+	}
+
+	return false
 }
 
 // DelegatingRetryPolicy never retries because the underlying function performs its own retries.
@@ -252,6 +282,65 @@ func (d *conflictAwareDecider) NextRetry(err error) (time.Duration, bool) {
 	return d.decider.NextRetry(err)
 }
 
+// NewRetryTransport returns an HTTP transport that retries requests failing before they reach the server.
+func NewRetryTransport() (http.RoundTripper, error) {
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, errors.New("unexpected default transport type")
+	}
+
+	transport = transport.Clone()
+	transport.DialContext = TimeoutDialContext(transport.DialContext, Timeout)
+	transport.ResponseHeaderTimeout = Timeout
+
+	return NewRetryRoundTripper(transport), nil
+}
+
+// NewRetryRoundTripper wraps roundTripper so requests failing before they reach the server are retried.
+func NewRetryRoundTripper(roundTripper http.RoundTripper) http.RoundTripper {
+	return &retryTransport{
+		roundTripper: roundTripper,
+		policy:       NewConnectionRetryPolicy(CountingRetryPolicy{}),
+	}
+}
+
+type retryTransport struct {
+	roundTripper http.RoundTripper
+	policy       RetryPolicy
+}
+
+func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	decider := t.policy.Begin()
+
+	for {
+		resp, err := t.roundTripper.RoundTrip(req)
+		if err == nil {
+			return resp, nil
+		}
+
+		proceed, ctxErr := decideAndWait(ctx, decider, err)
+		if ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !proceed {
+			return nil, err
+		}
+
+		if req.Body != nil {
+			if req.GetBody == nil {
+				return nil, err
+			}
+
+			body, bodyErr := req.GetBody()
+			if bodyErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("cannot retry: cannot reset request body: %w", bodyErr))
+			}
+			req.Body = body
+		}
+	}
+}
+
 type timeoutError struct {
 	err error
 }
@@ -297,6 +386,17 @@ func (d *timeoutRetryDecider) NextRetry(err error) (time.Duration, bool) {
 	d.retry++
 
 	return countingBackoff(d.retry)
+}
+
+func countingBackoff(retry int) (time.Duration, bool) {
+	if retry > Retries {
+		return 0, false
+	}
+
+	backoff := min(RetryBaseDelay<<(retry-1), RetryMaxDelay)
+
+	//nolint:gosec // Jitter is decorrelation noise and is not security-sensitive, predictability is harmless.
+	return max(backoff+rand.N(retryJitter*2+1)-retryJitter, RetryBaseDelay), true
 }
 
 // DelegatingTimeoutPolicy never bounds an operation because the underlying function enforces its own timeouts.
@@ -406,11 +506,11 @@ type RangeSource interface {
 }
 
 // NewRetryingReader opens Content from a source and returns a self-healing seekable reader over it.
-func NewRetryingReader(ctx context.Context, retrier Retrier, source ContentSource) (io.ReadSeekCloser, error) {
+func NewRetryingReader(ctx context.Context, policy RetryPolicy, source ContentSource) (io.ReadSeekCloser, error) {
 	r := &retryingReader{
-		retrier: retrier,
-		source:  source,
-		ctx:     ctx,
+		policy: policy,
+		source: source,
+		ctx:    ctx,
 	}
 
 	err := r.open(0)
@@ -422,9 +522,9 @@ func NewRetryingReader(ctx context.Context, retrier Retrier, source ContentSourc
 }
 
 type retryingReader struct {
-	retrier Retrier
-	source  ContentSource
-	ctx     context.Context //nolint:containedctx // Read carries no context, so reopens reuse the one from NewRetryingReader.
+	policy RetryPolicy
+	source ContentSource
+	ctx    context.Context //nolint:containedctx // Read carries no context, so reopens reuse the one from NewRetryingReader.
 
 	content        Content
 	offset         int64
@@ -444,7 +544,7 @@ func (r *retryingReader) Read(p []byte) (int, error) {
 		return 0, errors.New("cannot read from closed content")
 	}
 
-	decider := r.retrier.retryPolicy.Begin()
+	decider := r.policy.Begin()
 
 	var retry int
 	for {
@@ -454,7 +554,7 @@ func (r *retryingReader) Read(p []byte) (int, error) {
 				return 0, fmt.Errorf("cannot read content: %w", r.readErr)
 			}
 
-			proceed, ctxErr := r.retrier.decideAndWait(r.ctx, decider, r.readErr)
+			proceed, ctxErr := decideAndWait(r.ctx, decider, r.readErr)
 			if ctxErr != nil {
 				return 0, ctxErr
 			}
@@ -502,6 +602,16 @@ func (r *retryingReader) read(p []byte) (int, error) {
 	}
 
 	return n, err
+}
+
+type eofReadCloser struct{}
+
+func (eofReadCloser) Read([]byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (eofReadCloser) Close() error {
+	return nil
 }
 
 func (r *retryingReader) Seek(offset int64, whence int) (int64, error) {
@@ -552,16 +662,6 @@ func (r *retryingReader) Seek(offset int64, whence int) (int64, error) {
 	r.readErr = nil
 
 	return target, nil
-}
-
-type eofReadCloser struct{}
-
-func (eofReadCloser) Read([]byte) (int, error) {
-	return 0, io.EOF
-}
-
-func (eofReadCloser) Close() error {
-	return nil
 }
 
 func (r *retryingReader) open(offset int64) error {
@@ -625,6 +725,23 @@ func (r *retryingReader) Size() int64 {
 	return r.content.Size
 }
 
+func decideAndWait(ctx context.Context, decider RetryDecider, err error) (bool, error) {
+	pause, shouldRetry := decider.NextRetry(err)
+	if !shouldRetry {
+		return false, nil
+	}
+
+	timer := time.NewTimer(pause)
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+
+	case <-timer.C:
+	}
+
+	return true, nil
+}
+
 // NewRangeSource converts a reader into a RangeSource if it supports independent ranged reads, taking ownership of it.
 func NewRangeSource(r io.Reader) (RangeSource, error) {
 	reader, ok := r.(*retryingReader)
@@ -636,7 +753,7 @@ func NewRangeSource(r io.Reader) (RangeSource, error) {
 	reader.content.ReadCloser = nil
 
 	return &rangeSource{
-		retrier:     reader.retrier,
+		policy:      reader.policy,
 		source:      reader.source,
 		identity:    reader.content.Identity,
 		size:        reader.content.Size,
@@ -645,7 +762,7 @@ func NewRangeSource(r io.Reader) (RangeSource, error) {
 }
 
 type rangeSource struct {
-	retrier  Retrier
+	policy   RetryPolicy
 	source   ContentSource
 	identity string
 	size     int64
@@ -667,9 +784,9 @@ func (s *rangeSource) OpenRange(ctx context.Context, offset, length int64) (io.R
 	}
 
 	reader := &retryingReader{
-		retrier: s.retrier,
-		source:  s.source,
-		ctx:     ctx,
+		policy: s.policy,
+		source: s.source,
+		ctx:    ctx,
 		content: Content{
 			Identity:  s.identity,
 			Size:      s.size,
@@ -722,6 +839,7 @@ type boundedReader struct {
 	reader io.ReadSeekCloser
 	base   int64
 	length int64
+
 	offset int64
 }
 
