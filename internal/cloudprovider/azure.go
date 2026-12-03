@@ -367,7 +367,6 @@ func (*azure) listRegions(ctx context.Context, retrier guard.Retrier, subscripti
 	unusableRegions := []string{
 		"jioindiacentral",
 		"jioindiawest",
-		"taiwannorth",
 		"chinaeast",
 		"chinanorth",
 	}
