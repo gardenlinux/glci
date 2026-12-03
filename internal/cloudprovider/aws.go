@@ -195,6 +195,16 @@ func (p *awsCredentialsProvider) Retrieve(context.Context) (awssdk.Credentials, 
 	}, nil
 }
 
+type awsConnectionErrorRetryable struct{}
+
+func (awsConnectionErrorRetryable) IsErrorRetryable(err error) awssdk.Ternary {
+	if guard.IsConnectionError(err) {
+		return awssdk.TrueTernary
+	}
+
+	return awssdk.UnknownTernary
+}
+
 func (p *awsSource) applyCredentials(ctx context.Context, rawCreds map[string]any) error {
 	var creds awsCredentials
 	err := parseCredentials(rawCreds, &creds)
@@ -224,8 +234,10 @@ func (p *awsSource) applyCredentials(ctx context.Context, rawCreds map[string]an
 				o.MaxAttempts = guard.Retries + 1
 				o.MaxBackoff = guard.RetryMaxDelay
 				o.RateLimiter = ratelimit.None
+				o.Retryables = append([]retry.IsErrorRetryable{awsConnectionErrorRetryable{}}, o.Retryables...)
 			})
 		}), config.WithHTTPClient(awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
+			t.DialContext = guard.TimeoutDialContext(t.DialContext, guard.Timeout)
 			t.ResponseHeaderTimeout = guard.Timeout
 		})))
 	if err != nil {
@@ -276,8 +288,10 @@ func (p *awsTarget) applyCredentials(ctx context.Context, rawCreds map[string]an
 				o.MaxAttempts = guard.Retries + 1
 				o.MaxBackoff = guard.RetryMaxDelay
 				o.RateLimiter = ratelimit.None
+				o.Retryables = append([]retry.IsErrorRetryable{awsConnectionErrorRetryable{}}, o.Retryables...)
 			})
 		}), config.WithHTTPClient(awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
+			t.DialContext = guard.TimeoutDialContext(t.DialContext, guard.Timeout)
 			t.ResponseHeaderTimeout = guard.Timeout
 		})))
 	if err != nil {
@@ -482,7 +496,7 @@ func (p *awsSource) GetObject(ctx context.Context, key string) (io.ReadCloser, e
 	}
 	log.Debug(ctx, "Getting object", "bucket", p.srcCfg.Bucket, "key", key)
 
-	return guard.NewRetryingReader(ctx, guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{}), awsContentSource{
+	return guard.NewRetryingReader(ctx, guard.CountingRetryPolicy{}, awsContentSource{
 		retrier:  p.retrier,
 		s3Client: p.s3Client,
 		bucket:   p.srcCfg.Bucket,

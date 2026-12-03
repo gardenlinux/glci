@@ -181,9 +181,10 @@ func (p *gcp) applyCredentials(ctx context.Context, rawCreds map[string]any) err
 	}
 
 	t = t.Clone()
+	t.DialContext = guard.TimeoutDialContext(t.DialContext, guard.Timeout)
 	t.ResponseHeaderTimeout = guard.Timeout
 	var transport http.RoundTripper
-	transport, err = transporthttp.NewTransport(ctx, t, option.WithTokenSource(&environment.tokenSource))
+	transport, err = transporthttp.NewTransport(ctx, guard.NewRetryRoundTripper(t), option.WithTokenSource(&environment.tokenSource))
 	if err != nil {
 		return fmt.Errorf("cannot create transport: %w", err)
 	}

@@ -158,7 +158,7 @@ func (p *stackit) applyCredentials(_ context.Context, rawCreds map[string]any) e
 	environment := p.environment()
 
 	var transport http.RoundTripper
-	transport, err = newRetryTransport()
+	transport, err = guard.NewRetryTransport()
 	if err != nil {
 		return err
 	}
