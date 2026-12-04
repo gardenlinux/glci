@@ -21,10 +21,6 @@ import (
 	"github.com/gardenlinux/glci/internal/module"
 )
 
-const (
-	revokeTimeout = time.Second * 7
-)
-
 //nolint:gochecknoinits // Required for automatic registration.
 func init() {
 	env.Clean("VAULT_")
@@ -34,7 +30,7 @@ func init() {
 			base:            b,
 			retrier:         guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.DelegatingTimeoutPolicy{}),
 			conflictRetrier: guard.NewRetrier(guard.NewConflictAwarePolicy(guard.DelegatingRetryPolicy{}), guard.DelegatingTimeoutPolicy{}),
-			revokeRetrier:   guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.NewCustomTimeoutPolicy(revokeTimeout)),
+			revokeRetrier:   guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.NewCustomTimeoutPolicy(time.Second*7)),
 			activeCreds:     make(map[CredsID]*vaultCreds),
 			activeSecrets:   make(map[string]*vaultSecret),
 			events:          make(chan vaultWatchEvent),
@@ -498,6 +494,10 @@ func (p *vault) loginWithToken(ctx context.Context, token string) error {
 		return fmt.Errorf("cannot determine whether token is renewable: %w", err)
 	}
 
+	if !renewable {
+		return nil
+	}
+
 	var ttl time.Duration
 	ttl, err = p.vaultSecret.TokenTTL()
 	if err != nil {
@@ -593,6 +593,10 @@ func (p *vault) Stop(ctx context.Context) error {
 		defer p.loginMtx.Unlock()
 
 		for key, secret := range p.activeSecrets {
+			if secret.secret != nil && secret.secret.LeaseID != "" {
+				go p.revokeSecret(ctx, secret.secret.LeaseID)
+			}
+
 			p.deactivateSecret(key, secret)
 		}
 
@@ -601,6 +605,8 @@ func (p *vault) Stop(ctx context.Context) error {
 
 	if ownToken {
 		p.revokeVault(ctx, p.vaultClient)
+	} else {
+		time.Sleep(time.Second * 3)
 	}
 
 	if err != nil {
@@ -964,20 +970,15 @@ func (p *vault) ReleaseCreds(ctx context.Context, id CredsID) {
 }
 
 func (p *vault) releaseSecrets(ctx context.Context, id CredsID, creds *vaultCreds, keys []string) {
-	var leaseIDs []string
 	for _, key := range keys {
 		leaseID := p.releaseSecret(key, id)
 		if leaseID != "" {
-			leaseIDs = append(leaseIDs, leaseID)
+			go p.revokeSecret(ctx, leaseID)
 		}
 	}
 
 	if p.activeCreds[id] == creds {
 		delete(p.activeCreds, id)
-	}
-
-	for _, leaseID := range leaseIDs {
-		go p.revokeSecret(ctx, leaseID)
 	}
 }
 
