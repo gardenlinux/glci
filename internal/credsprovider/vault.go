@@ -398,17 +398,7 @@ func (p *vault) login(ctx context.Context) error {
 			return errors.New("empty token")
 		}
 
-		p.vaultClient.SetToken(token)
-
-		return p.retrier.Do(ctx, "look up token", func(ctx context.Context) error {
-			var inErr error
-			p.vaultSecret, inErr = p.vaultClient.Auth().Token().LookupSelfWithContext(ctx)
-			if inErr != nil {
-				return fmt.Errorf("cannot look up token: %w", inErr)
-			}
-
-			return nil
-		})
+		return p.loginWithToken(ctx, token)
 
 	case p.credsCfg.TokenFile != "":
 		log.Debug(ctx, "Using provided token")
@@ -421,17 +411,7 @@ func (p *vault) login(ctx context.Context) error {
 			return errors.New("empty token")
 		}
 
-		p.vaultClient.SetToken(token)
-
-		return p.retrier.Do(ctx, "look up token", func(ctx context.Context) error {
-			var inErr error
-			p.vaultSecret, inErr = p.vaultClient.Auth().Token().LookupSelfWithContext(ctx)
-			if inErr != nil {
-				return fmt.Errorf("cannot look up token: %w", inErr)
-			}
-
-			return nil
-		})
+		return p.loginWithToken(ctx, token)
 
 	case p.credsCfg.RoleID != "" && p.credsCfg.SecretID != "":
 		log.Debug(ctx, "Using AppRole")
@@ -494,6 +474,43 @@ func (p *vault) login(ctx context.Context) error {
 	default:
 		return errors.New("missing Vault credentials")
 	}
+}
+
+func (p *vault) loginWithToken(ctx context.Context, token string) error {
+	p.vaultClient.SetToken(token)
+
+	err := p.retrier.Do(ctx, "look up token", func(ctx context.Context) error {
+		var inErr error
+		p.vaultSecret, inErr = p.vaultClient.Auth().Token().LookupSelfWithContext(ctx)
+		if inErr != nil {
+			return fmt.Errorf("cannot look up token: %w", inErr)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	var renewable bool
+	renewable, err = p.vaultSecret.TokenIsRenewable()
+	if err != nil {
+		return fmt.Errorf("cannot determine whether token is renewable: %w", err)
+	}
+
+	var ttl time.Duration
+	ttl, err = p.vaultSecret.TokenTTL()
+	if err != nil {
+		return fmt.Errorf("cannot determine token TTL: %w", err)
+	}
+
+	p.vaultSecret.Auth = &api.SecretAuth{
+		ClientToken:   token,
+		Renewable:     renewable,
+		LeaseDuration: int(ttl.Seconds()),
+	}
+
+	return nil
 }
 
 func (p *vault) deliverCreds(ctx context.Context, id CredsID, reactivate func(ctx context.Context, creds *vaultCreds) error) error {
