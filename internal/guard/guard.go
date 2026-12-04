@@ -282,7 +282,7 @@ func (d *conflictAwareDecider) NextRetry(err error) (time.Duration, bool) {
 	return d.decider.NextRetry(err)
 }
 
-// NewRetryTransport returns an HTTP transport that retries requests failing before they reach the server.
+// NewRetryTransport returns an HTTP transport that retries requests that fail before reaching the server, keeping a seekable body open.
 func NewRetryTransport() (http.RoundTripper, error) {
 	transport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -296,10 +296,10 @@ func NewRetryTransport() (http.RoundTripper, error) {
 	return NewRetryRoundTripper(transport), nil
 }
 
-// NewRetryRoundTripper wraps roundTripper so requests failing before they reach the server are retried.
+// NewRetryRoundTripper wraps roundTripper to retry requests that fail before reaching the server, keeping a seekable body open.
 func NewRetryRoundTripper(roundTripper http.RoundTripper) http.RoundTripper {
 	return &retryTransport{
-		roundTripper: roundTripper,
+		roundTripper: NewRewindableBodyRoundTripper(roundTripper),
 		policy:       NewConnectionRetryPolicy(CountingRetryPolicy{}),
 	}
 }
@@ -339,6 +339,53 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			req.Body = body
 		}
 	}
+}
+
+// NewRewindableBodyRoundTripper can rewind a seekable request body and does not close it.
+func NewRewindableBodyRoundTripper(roundTripper http.RoundTripper) http.RoundTripper {
+	return &rewindableBodyTransport{
+		roundTripper: roundTripper,
+	}
+}
+
+type rewindableBodyTransport struct {
+	roundTripper http.RoundTripper
+}
+
+type readSeekNopCloser struct {
+	io.ReadSeeker
+}
+
+func (readSeekNopCloser) Close() error {
+	return nil
+}
+
+func (t *rewindableBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil && req.GetBody == nil {
+		rs, ok := req.Body.(io.ReadSeeker)
+		if ok {
+			start, err := rs.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return nil, fmt.Errorf("cannot reset request body: %w", err)
+			}
+
+			req.Body = readSeekNopCloser{
+				ReadSeeker: rs,
+			}
+			req.GetBody = func() (io.ReadCloser, error) {
+				_, inErr := rs.Seek(start, io.SeekStart)
+				if inErr != nil {
+					return nil, fmt.Errorf("cannot reset request body: %w", inErr)
+				}
+
+				return readSeekNopCloser{
+					ReadSeeker: rs,
+				}, nil
+			}
+		}
+	}
+
+	return t.roundTripper.RoundTrip(req)
 }
 
 type timeoutError struct {

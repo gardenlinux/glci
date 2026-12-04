@@ -402,20 +402,18 @@ func (p *stackit) putImageData(ctx context.Context, uploadURL string, source Art
 
 	log.Info(ctx, "Uploading image data")
 	err = p.environment().uploadRetrier.Do(ctx, "upload image", func(ctx context.Context) error {
-		req, inErr := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, obj)
+		_, inErr := obj.Seek(0, io.SeekStart)
+		if inErr != nil {
+			return fmt.Errorf("cannot rewind object: %w", inErr)
+		}
+
+		var req *http.Request
+		req, inErr = http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, obj)
 		if inErr != nil {
 			return fmt.Errorf("cannot create upload request: %w", inErr)
 		}
 
 		req.Header.Set("Content-Type", "application/octet-stream")
-		req.GetBody = func() (io.ReadCloser, error) {
-			_, inInErr := obj.Seek(0, io.SeekStart)
-			if inInErr != nil {
-				return nil, fmt.Errorf("cannot rewind object: %w", inInErr)
-			}
-
-			return io.NopCloser(obj), nil
-		}
 		req.ContentLength = properties.Size
 
 		var resp *http.Response
