@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hashicorp/vault/api"
 	"github.com/hashicorp/vault/api/auth/approle"
@@ -20,6 +21,10 @@ import (
 	"github.com/gardenlinux/glci/internal/module"
 )
 
+const (
+	revokeTimeout = time.Second * 7
+)
+
 //nolint:gochecknoinits // Required for automatic registration.
 func init() {
 	env.Clean("VAULT_")
@@ -29,6 +34,7 @@ func init() {
 			base:            b,
 			retrier:         guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.DelegatingTimeoutPolicy{}),
 			conflictRetrier: guard.NewRetrier(guard.NewConflictAwarePolicy(guard.DelegatingRetryPolicy{}), guard.DelegatingTimeoutPolicy{}),
+			revokeRetrier:   guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.NewCustomTimeoutPolicy(revokeTimeout)),
 			activeCreds:     make(map[CredsID]*vaultCreds),
 			activeSecrets:   make(map[string]*vaultSecret),
 			events:          make(chan vaultWatchEvent),
@@ -47,6 +53,7 @@ type vault struct {
 	vaultWatcher    *api.LifetimeWatcher
 	retrier         guard.Retrier
 	conflictRetrier guard.Retrier
+	revokeRetrier   guard.Retrier
 	maintainExec    parallel.ErrGroupExecutor
 
 	loginMtx        sync.Mutex
@@ -142,6 +149,13 @@ func (p *vault) Start(ctx context.Context) error {
 	p.maintainExec.Go(func(ctx context.Context) error {
 		inErr := p.maintain(ctx)
 		if inErr != nil {
+			if ctx.Err() != nil {
+				p.err = &contextDoneError{}
+				close(p.errCh)
+
+				return nil //nolint:nilerr // Context cancellation is benign and surfaced via p.err.
+			}
+
 			log.Error(ctx, inErr)
 			p.err = inErr
 			close(p.errCh)
@@ -367,7 +381,7 @@ func (p *vault) reestablishVault(ctx context.Context) error {
 	}
 
 	if retiredClient != nil {
-		go p.revokeVault(ctx, retiredClient)
+		p.revokeVault(ctx, retiredClient)
 	}
 
 	return nil
@@ -579,10 +593,12 @@ func (p *vault) Stop(ctx context.Context) error {
 	return nil
 }
 
-func (*vault) revokeVault(ctx context.Context, client *api.Client) {
+func (p *vault) revokeVault(ctx context.Context, client *api.Client) {
 	log.Debug(ctx, "Revoking Vault secret")
 
-	_ = client.Auth().Token().RevokeSelfWithContext(context.WithoutCancel(ctx), "")
+	_ = p.revokeRetrier.Do(context.WithoutCancel(ctx), "revoke token", func(ctx context.Context) error {
+		return client.Auth().Token().RevokeSelfWithContext(ctx, "")
+	})
 }
 
 func (*vault) Type() string {
@@ -990,13 +1006,25 @@ func (p *vault) deactivateSecret(key string, secret *vaultSecret) {
 func (p *vault) revokeSecret(ctx context.Context, leaseID string) {
 	log.Debug(ctx, "Revoking Vault secret", "leaseID", leaseID)
 
-	_ = p.vaultClient.Sys().RevokeWithContext(context.WithoutCancel(ctx), leaseID)
+	_ = p.revokeRetrier.Do(context.WithoutCancel(ctx), "revoke secret", func(ctx context.Context) error {
+		return p.vaultClient.Sys().RevokeWithContext(ctx, leaseID)
+	})
+}
+
+type contextDoneError struct{}
+
+func (*contextDoneError) Error() string {
+	return "credential maintenance halted"
 }
 
 func (p *vault) ensureNoError() error {
 	select {
 	case <-p.errCh:
-		return fmt.Errorf("a Vault error has been encountered: %w", p.err)
+		_, ok := errors.AsType[*contextDoneError](p.err)
+		if !ok {
+			return fmt.Errorf("a Vault error has been encountered: %w", p.err)
+		}
+
 	default:
 	}
 
