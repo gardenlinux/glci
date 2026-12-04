@@ -1029,7 +1029,7 @@ func newRetryTransport() (*retry.Transport, error) {
 	t = t.Clone()
 	t.ResponseHeaderTimeout = guard.Timeout
 	t.DialContext = guard.TimeoutDialContext(t.DialContext, guard.Timeout)
-	transport := retry.NewTransport(t)
+	transport := retry.NewTransport(guard.NewRewindableBodyRoundTripper(t))
 	transport.Policy = func() retry.Policy {
 		return &retry.GenericPolicy{
 			Retryable: retryPredicate,
