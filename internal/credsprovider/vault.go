@@ -217,6 +217,11 @@ func (p *vault) maintainVault(ctx context.Context) (bool, error) {
 
 				log.Error(ctx, fmt.Errorf("cannot renew Vault credentials: %w", err))
 			}
+
+			if !p.ownToken {
+				continue
+			}
+
 			return true, nil
 
 		case <-p.vaultWatcher.RenewCh():
