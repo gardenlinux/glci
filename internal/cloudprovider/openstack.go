@@ -53,14 +53,18 @@ func (*openstack) DestinationKeys() []string {
 	return []string{"default"}
 }
 
+func (p *openstack) PrimarySource() ObjectSource {
+	return p.source
+}
+
 type openstack struct {
 	nonFusableTarget
 
 	base *module.Base
 
 	credsSource credsprovider.CredsSource
-	source      ArtifactSource
-	sourceChina ArtifactSource
+	source      ObjectSource
+	sourceChina MirrorObjectSource
 
 	pubCfg openstackPublishingConfig
 
@@ -223,17 +227,17 @@ func (p *openstack) RequiredReplications(manifest *gardenlinux.Manifest) ([]Repl
 		return nil, nil
 	}
 
-	imagePath, err := manifest.PathBySuffix(".vmdk")
+	imagePath, err := manifest.ObjectRefBySuffix(".vmdk")
 	if err != nil {
 		return nil, err
 	}
 
 	return []Replication{{
-		Origin:        p.source,
-		OriginID:      p.pubCfg.Source,
-		Destination:   p.sourceChina,
-		DestinationID: p.pubCfg.SourceChina,
-		Key:           imagePath.S3Key,
+		Origin:   p.source,
+		OriginID: p.pubCfg.Source,
+		Mirror:   p.sourceChina,
+		MirrorID: p.pubCfg.SourceChina,
+		Key:      imagePath.Key,
 	}}, nil
 }
 
@@ -345,8 +349,8 @@ func (p *openstack) Publish(ctx context.Context, flavor string, manifest *garden
 	}
 
 	image := p.imageName(flavor, manifest.Version, manifest.BuildCommittish)
-	var imagePath gardenlinux.S3ReleaseFile
-	imagePath, err = manifest.PathBySuffix(".vmdk")
+	var imagePath gardenlinux.ObjectRef
+	imagePath, err = manifest.ObjectRefBySuffix(".vmdk")
 	if err != nil {
 		return nil, fmt.Errorf("missing image: %w", err)
 	}
@@ -385,7 +389,7 @@ func (p *openstack) Publish(ctx context.Context, flavor string, manifest *garden
 					}
 					ctx = log.WithValues(ctx, "imageID", imageID)
 
-					inInErr = p.importImage(ctx, region, source, imagePath.S3Key, imageID)
+					inInErr = p.importImage(ctx, region, source, imagePath.Key, imageID)
 					if inInErr != nil {
 						return fmt.Errorf("cannot import image for region %s: %w", region, inInErr)
 					}
@@ -503,8 +507,8 @@ func (p *openstack) createImage(ctx context.Context, region, image string, varia
 	return img.ID, nil
 }
 
-func (p *openstack) importImage(ctx context.Context, region string, source ArtifactSource, key, imageID string) error {
-	url, err := source.GetObjectURL(ctx, key)
+func (p *openstack) importImage(ctx context.Context, region string, source ObjectSource, key, imageID string) error {
+	url, err := source.GetURL(ctx, key)
 	if err != nil {
 		return fmt.Errorf("cannot get image URL for %s: %w", key, err)
 	}
@@ -763,13 +767,13 @@ func (p *openstack) Configure(rawCfg map[string]any) error {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ArtifactSource](p, &p.source, p.pubCfg.Source)
+	err = p.base.RegisterRef[ObjectSource](p, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}
 
 	if p.pubCfg.SourceChina != "" {
-		err = p.base.RegisterRef[ArtifactSource](p, &p.sourceChina, p.pubCfg.SourceChina)
+		err = p.base.RegisterRef[MirrorObjectSource](p, &p.sourceChina, p.pubCfg.SourceChina)
 		if err != nil {
 			return fmt.Errorf("cannot register source: %w", err)
 		}

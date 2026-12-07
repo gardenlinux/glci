@@ -28,9 +28,9 @@ type Publisher struct {
 	base *module.Base
 
 	creds          credsprovider.CredsSource
-	sources        []cloudprovider.ArtifactSource
-	manifestSource cloudprovider.ArtifactSource
-	manifestTarget cloudprovider.ArtifactSource
+	sources        []cloudprovider.ObjectSource
+	manifestSource cloudprovider.ObjectStore
+	manifestTarget cloudprovider.ObjectStore
 	targets        []cloudprovider.PublishingTarget
 	ocmTarget      cloudprovider.OCMTarget
 	state          resilience.StatePersistor
@@ -48,7 +48,7 @@ type FlavorConfig struct {
 
 type publisherConfig struct {
 	Credentials    module.Slot[credsprovider.CredsSource]           `mapstructure:"credentials"`
-	Sources        module.SliceSlot[cloudprovider.ArtifactSource]   `mapstructure:"sources"`
+	Sources        module.SliceSlot[cloudprovider.ObjectSource]     `mapstructure:"sources"`
 	ManifestSource string                                           `mapstructure:"manifest_source"`
 	ManifestTarget string                                           `mapstructure:"manifest_target,omitzero"`
 	Targets        module.SliceSlot[cloudprovider.PublishingTarget] `mapstructure:"targets"`
@@ -100,7 +100,7 @@ func (p *Publisher) Configure(rawCfg map[string]any) error {
 	if len(p.cfg.Sources.Items) == 0 {
 		return errors.New("missing sources")
 	}
-	p.sources, err = p.base.ConfigureModules(cloudprovider.ArtifactSourceCategory, p.cfg.Sources)
+	p.sources, err = p.base.ConfigureModules(cloudprovider.ObjectSourceCategory, p.cfg.Sources)
 	if err != nil {
 		return fmt.Errorf("cannot configure sources: %w", err)
 	}
@@ -138,7 +138,7 @@ func (p *Publisher) Configure(rawCfg map[string]any) error {
 	if p.cfg.ManifestSource == "" {
 		return errors.New("missing manifest source")
 	}
-	err = p.base.RegisterRef[cloudprovider.ArtifactSource](p, &p.manifestSource, p.cfg.ManifestSource)
+	err = p.base.RegisterRef[cloudprovider.ObjectStore](p, &p.manifestSource, p.cfg.ManifestSource)
 	if err != nil {
 		return fmt.Errorf("cannot register manifest source: %w", err)
 	}
@@ -147,7 +147,7 @@ func (p *Publisher) Configure(rawCfg map[string]any) error {
 	if manifestTargetID == "" {
 		manifestTargetID = p.cfg.ManifestSource
 	}
-	err = p.base.RegisterRef[cloudprovider.ArtifactSource](p, &p.manifestTarget, manifestTargetID)
+	err = p.base.RegisterRef[cloudprovider.ObjectStore](p, &p.manifestTarget, manifestTargetID)
 	if err != nil {
 		return fmt.Errorf("cannot register manifest target: %w", err)
 	}
@@ -228,7 +228,7 @@ func (p *Publisher) Configurables() []module.Configurable {
 	return configurables
 }
 
-// SourceConfigurables returns its configurables that are artifact sources.
+// SourceConfigurables returns its configurables that are object sources.
 func (p *Publisher) SourceConfigurables() []module.Configurable {
 	return module.AppendConfigurables(nil, p.sources)
 }

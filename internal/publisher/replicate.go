@@ -9,7 +9,7 @@ import (
 	"github.com/gardenlinux/glci/internal/log"
 )
 
-// Replicate copies artifacts requiring replication between artifact sources.
+// Replicate copies artifacts requiring replication between object sources.
 func (p *Publisher) Replicate(ctx context.Context, version, commit string) error {
 	ctx = log.WithValues(ctx, "op", "replicate", "version", version, "commit", commit)
 
@@ -21,17 +21,17 @@ func (p *Publisher) Replicate(ctx context.Context, version, commit string) error
 	log.Info(ctx, "Replicating artifacts", "count", len(replications))
 
 	type object struct {
-		source cloudprovider.ArtifactSource
+		source cloudprovider.ObjectSource
 		key    string
 	}
 
 	objectReplications := make(map[object][]cloudprovider.Replication)
 	for _, r := range replications {
-		destinationObject := object{
-			source: r.Destination,
+		mirrorObject := object{
+			source: r.Mirror,
 			key:    r.Key,
 		}
-		objectReplications[destinationObject] = append(objectReplications[destinationObject], r)
+		objectReplications[mirrorObject] = append(objectReplications[mirrorObject], r)
 	}
 
 	err = concurrency.RunTasks(ctx, replications, func(replication cloudprovider.Replication) ([]cloudprovider.Replication, error) {
@@ -42,7 +42,7 @@ func (p *Publisher) Replicate(ctx context.Context, version, commit string) error
 
 		return objectReplications[originObject], nil
 	}, func(ctx context.Context, replication cloudprovider.Replication) error {
-		ctx = log.WithValues(ctx, "key", replication.Key, "origin", replication.OriginID, "destination", replication.DestinationID)
+		ctx = log.WithValues(ctx, "key", replication.Key, "origin", replication.OriginID, "mirror", replication.MirrorID)
 
 		replicated, inErr := replication.IsReplicated(ctx)
 		if inErr != nil {
@@ -53,7 +53,7 @@ func (p *Publisher) Replicate(ctx context.Context, version, commit string) error
 		}
 
 		log.Info(ctx, "Replicating artifact")
-		inErr = cloudprovider.ReplicateArtifact(ctx, replication.Origin, replication.Destination, replication.Key)
+		inErr = replication.Replicate(ctx)
 		if inErr != nil {
 			return fmt.Errorf("cannot replicate %s: %w", replication.Key, inErr)
 		}

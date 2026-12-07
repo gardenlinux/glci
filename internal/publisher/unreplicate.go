@@ -10,7 +10,7 @@ import (
 	"github.com/gardenlinux/glci/internal/log"
 )
 
-// Unreplicate deletes the artifacts that replication would copy between artifact sources.
+// Unreplicate deletes the artifacts that replication would copy between object sources.
 func (p *Publisher) Unreplicate(ctx context.Context, version, commit string, steamroll bool) error {
 	ctx = log.WithValues(ctx, "op", "unreplicate", "version", version, "commit", commit)
 
@@ -22,7 +22,7 @@ func (p *Publisher) Unreplicate(ctx context.Context, version, commit string, ste
 	log.Info(ctx, "Unreplicating artifacts", "count", len(replications))
 
 	type object struct {
-		source cloudprovider.ArtifactSource
+		source cloudprovider.ObjectSource
 		key    string
 	}
 
@@ -36,14 +36,14 @@ func (p *Publisher) Unreplicate(ctx context.Context, version, commit string, ste
 	}
 
 	err = concurrency.RunTasks(ctx, replications, func(replication cloudprovider.Replication) ([]cloudprovider.Replication, error) {
-		destinationObject := object{
-			source: replication.Destination,
+		mirrorObject := object{
+			source: replication.Mirror,
 			key:    replication.Key,
 		}
 
-		return originReplications[destinationObject], nil
+		return originReplications[mirrorObject], nil
 	}, func(ctx context.Context, replication cloudprovider.Replication) error {
-		ctx = log.WithValues(ctx, "key", replication.Key, "origin", replication.OriginID, "destination", replication.DestinationID)
+		ctx = log.WithValues(ctx, "key", replication.Key, "origin", replication.OriginID, "mirror", replication.MirrorID)
 
 		replicated, inErr := replication.IsReplicated(ctx)
 		if inErr != nil {
@@ -51,7 +51,7 @@ func (p *Publisher) Unreplicate(ctx context.Context, version, commit string, ste
 		}
 		if !replicated {
 			if !steamroll {
-				_, inErr = replication.Destination.GetObjectProperties(ctx, replication.Key)
+				_, inErr = replication.Mirror.GetProperties(ctx, replication.Key)
 				_, ok := errors.AsType[*cloudprovider.KeyNotFoundError](inErr)
 				if ok {
 					return nil
@@ -67,7 +67,7 @@ func (p *Publisher) Unreplicate(ctx context.Context, version, commit string, ste
 		}
 
 		log.Info(ctx, "Unreplicating artifact")
-		inErr = replication.Destination.DeleteObject(ctx, replication.Key, steamroll)
+		inErr = replication.Unreplicate(ctx, steamroll)
 		if inErr != nil {
 			return fmt.Errorf("cannot unreplicate %s: %w", replication.Key, inErr)
 		}

@@ -22,8 +22,8 @@ func publishCmd() *cobra.Command {
 
 	c.Flags().StringP("version", "v", "", "release version")
 	c.Flags().StringP("commit", "c", "", "release commit(ish)")
-	c.Flags().Bool("replicate", false, "replicate artifacts between artifact sources before publishing")
-	c.Flags().Bool("unreplicate", false, "unreplicate artifacts from artifact sources after publishing")
+	c.Flags().Bool("replicate", false, "replicate artifacts between object sources before publishing")
+	c.Flags().Bool("unreplicate", false, "unreplicate artifacts from object sources after publishing")
 	c.Flags().Bool("omit-irreversible", false, "omit publishing anything that cannot be unpublished (implies --omit-component-descriptor)")
 	c.Flags().Bool("omit-component-descriptor", false, "omit publishing a component descriptor")
 

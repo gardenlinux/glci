@@ -60,6 +60,10 @@ func (*aliyun) DestinationKeys() []string {
 	return []string{"default"}
 }
 
+func (p *aliyun) PrimarySource() ObjectSource {
+	return p.source
+}
+
 type aliyun struct {
 	nonFusableTarget
 	noReplicationsTarget
@@ -67,7 +71,7 @@ type aliyun struct {
 	base *module.Base
 
 	credsSource credsprovider.CredsSource
-	source      ArtifactSource
+	source      ObjectSource
 
 	pubCfg aliyunPublishingConfig
 
@@ -371,8 +375,8 @@ func (p *aliyun) Publish(ctx context.Context, flavor string, manifest *gardenlin
 	}
 
 	image := p.imageName(flavor, manifest.Version, manifest.BuildCommittish)
-	var imagePath gardenlinux.S3ReleaseFile
-	imagePath, err = manifest.PathBySuffix(".qcow2")
+	var imagePath gardenlinux.ObjectRef
+	imagePath, err = manifest.ObjectRefBySuffix(".qcow2")
 	if err != nil {
 		return nil, fmt.Errorf("missing image: %w", err)
 	}
@@ -388,7 +392,7 @@ func (p *aliyun) Publish(ctx context.Context, flavor string, manifest *gardenlin
 		Region: region,
 	})
 	var blob string
-	blob, err = p.uploadBlob(ctx, p.source, imagePath.S3Key, image)
+	blob, err = p.uploadBlob(ctx, p.source, imagePath.Key, image)
 	if err != nil {
 		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot upload blob for image %s: %w", image, err))
 	}
@@ -466,7 +470,7 @@ func (p *aliyun) Publish(ctx context.Context, flavor string, manifest *gardenlin
 	}, nil
 }
 
-func (p *aliyun) uploadBlob(ctx context.Context, source ArtifactSource, key, image string) (string, error) {
+func (p *aliyun) uploadBlob(ctx context.Context, source ObjectSource, key, image string) (string, error) {
 	ossKey := image + ".qcow2"
 	ctx = log.WithValues(ctx, "bucket", p.pubCfg.Bucket, "key", key, "ossKey", ossKey)
 
@@ -1044,7 +1048,7 @@ func (p *aliyun) Configure(rawCfg map[string]any) error {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ArtifactSource](p, &p.source, p.pubCfg.Source)
+	err = p.base.RegisterRef[ObjectSource](p, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}

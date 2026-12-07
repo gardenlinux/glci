@@ -44,7 +44,7 @@ type ociTarget struct {
 	publishingGroupsFromManifest bool
 
 	credsSource credsprovider.CredsSource
-	source      ArtifactSource
+	source      ObjectSource
 
 	pubCfg                   ociPublishingConfig
 	explicitPublishingGroups map[string]ociPublishingGroup
@@ -307,6 +307,10 @@ func (p *ociTarget) DestinationKeys() []string {
 	}
 
 	return destinationKeys
+}
+
+func (p *ociTarget) PrimarySource() ObjectSource {
+	return p.source
 }
 
 func (*ociTarget) architecture(arch gardenlinux.Architecture) (string, error) {
@@ -887,7 +891,7 @@ func (p *ociTarget) Configure(rawCfg map[string]any) error {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ArtifactSource](p.self, &p.source, p.pubCfg.Source)
+	err = p.base.RegisterRef[ObjectSource](p.self, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}
