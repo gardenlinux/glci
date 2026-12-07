@@ -452,7 +452,8 @@ func (p *gcp) uploadBlob(ctx context.Context, source ArtifactSource, key, image 
 				Initial: guard.RetryBaseDelay,
 				Max:     guard.RetryMaxDelay,
 			})).NewWriter(writeCtx)
-			w.ChunkRetryDeadline = guard.Timeout
+			w.ChunkTransferTimeout = guard.Timeout
+			w.ChunkRetryDeadline = guard.Timeout * (guard.Retries + 1)
 
 			_, inInErr = io.Copy(w, obj)
 			if inInErr != nil {

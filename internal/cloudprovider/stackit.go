@@ -647,7 +647,7 @@ func (p *stackit) Configure(rawCfg map[string]any) error {
 	environment.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
 		return int(environment.credsGen.Load())
 	}), guard.DelegatingTimeoutPolicy{})
-	environment.uploadRetrier = guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
+	environment.uploadRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
 	environment.imageRetrier = guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.NewCustomTimeoutPolicy(stackitImageWaitTimeout))
 
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
