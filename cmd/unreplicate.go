@@ -15,7 +15,7 @@ import (
 func unreplicateCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "unreplicate",
-		Short: "'Unreplicate Garden Linux release artifacts from artifact sources",
+		Short: "'Unreplicate Garden Linux release artifacts from object sources",
 		Args:  cobra.NoArgs,
 		RunE:  cli.RunFunc(unreplicate),
 	}
@@ -38,7 +38,7 @@ func unreplicate(ctx context.Context, cfg *viper.Viper, _ []string) error {
 	var stop func() error
 	stop, err = g.Start(ctx, g.Publisher.SourceConfigurables()...)
 	if err != nil {
-		return fmt.Errorf("cannot start artifact sources: %w", err)
+		return fmt.Errorf("cannot start object sources: %w", err)
 	}
 	defer func() {
 		_ = stop()

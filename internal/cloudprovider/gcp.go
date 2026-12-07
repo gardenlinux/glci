@@ -77,6 +77,10 @@ func (*gcp) DestinationKeys() []string {
 	return []string{"default"}
 }
 
+func (p *gcp) PrimarySource() ObjectSource {
+	return p.source
+}
+
 type gcp struct {
 	nonFusableTarget
 	noReplicationsTarget
@@ -84,7 +88,7 @@ type gcp struct {
 	base *module.Base
 
 	credsSource credsprovider.CredsSource
-	source      ArtifactSource
+	source      ObjectSource
 
 	pubCfg gcpPublishingConfig
 
@@ -310,8 +314,8 @@ func (p *gcp) Publish(ctx context.Context, flavor string, manifest *gardenlinux.
 	}
 
 	image := p.imageName(flavor, manifest.Version, manifest.BuildCommittish)
-	var imagePath gardenlinux.S3ReleaseFile
-	imagePath, err = manifest.PathBySuffix(".gcpimage.tar.gz")
+	var imagePath gardenlinux.ObjectRef
+	imagePath, err = manifest.ObjectRefBySuffix(".gcpimage.tar.gz")
 	if err != nil {
 		return nil, fmt.Errorf("missing image: %w", err)
 	}
@@ -332,7 +336,7 @@ func (p *gcp) Publish(ctx context.Context, flavor string, manifest *gardenlinux.
 
 	ctx = resilience.BeginOperation(ctx, "publish/"+image, &gcpOperationState{})
 	var blob, blobURL string
-	blob, blobURL, err = p.uploadBlob(ctx, p.source, imagePath.S3Key, image)
+	blob, blobURL, err = p.uploadBlob(ctx, p.source, imagePath.Key, image)
 	if err != nil {
 		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot upload blob for image %s: %w", image, err))
 	}
@@ -359,7 +363,7 @@ func (p *gcp) Publish(ctx context.Context, flavor string, manifest *gardenlinux.
 	}, nil
 }
 
-func (*gcp) prepareSecureBoot(ctx context.Context, source ArtifactSource, manifest *gardenlinux.Manifest) (bool, string, string, string,
+func (*gcp) prepareSecureBoot(ctx context.Context, source ObjectSource, manifest *gardenlinux.Manifest) (bool, string, string, string,
 	error,
 ) {
 	var pk, kek, db string
@@ -368,13 +372,13 @@ func (*gcp) prepareSecureBoot(ctx context.Context, source ArtifactSource, manife
 		fetchCertificates := concurrency.NewActivity(ctx)
 
 		fetchCertificates.Go(func(ctx context.Context) error {
-			pkFile, inErr := manifest.PathBySuffix(".secureboot.pk.der")
+			pkFile, inErr := manifest.ObjectRefBySuffix(".secureboot.pk.der")
 			if inErr != nil {
 				return fmt.Errorf("missing secureboot PK: %w", inErr)
 			}
 
 			var rawPK []byte
-			rawPK, inErr = getObjectBytes(ctx, source, pkFile.S3Key)
+			rawPK, inErr = getObjectBytes(ctx, source, pkFile.Key)
 			if inErr != nil {
 				return fmt.Errorf("cannot get PK: %w", inErr)
 			}
@@ -384,13 +388,13 @@ func (*gcp) prepareSecureBoot(ctx context.Context, source ArtifactSource, manife
 		})
 
 		fetchCertificates.Go(func(ctx context.Context) error {
-			kekFile, inErr := manifest.PathBySuffix(".secureboot.kek.der")
+			kekFile, inErr := manifest.ObjectRefBySuffix(".secureboot.kek.der")
 			if inErr != nil {
 				return fmt.Errorf("missing KEK: %w", inErr)
 			}
 
 			var rawKEK []byte
-			rawKEK, inErr = getObjectBytes(ctx, source, kekFile.S3Key)
+			rawKEK, inErr = getObjectBytes(ctx, source, kekFile.Key)
 			if inErr != nil {
 				return fmt.Errorf("cannot get KEK: %w", inErr)
 			}
@@ -400,13 +404,13 @@ func (*gcp) prepareSecureBoot(ctx context.Context, source ArtifactSource, manife
 		})
 
 		fetchCertificates.Go(func(ctx context.Context) error {
-			dbFile, inErr := manifest.PathBySuffix(".secureboot.db.der")
+			dbFile, inErr := manifest.ObjectRefBySuffix(".secureboot.db.der")
 			if inErr != nil {
 				return fmt.Errorf("missing DB: %w", inErr)
 			}
 
 			var rawDB []byte
-			rawDB, inErr = getObjectBytes(ctx, source, dbFile.S3Key)
+			rawDB, inErr = getObjectBytes(ctx, source, dbFile.Key)
 			if inErr != nil {
 				return fmt.Errorf("cannot get DB: %w", inErr)
 			}
@@ -424,7 +428,7 @@ func (*gcp) prepareSecureBoot(ctx context.Context, source ArtifactSource, manife
 	return manifest.SecureBoot, pk, kek, db, nil
 }
 
-func (p *gcp) uploadBlob(ctx context.Context, source ArtifactSource, key, image string) (string, string, error) {
+func (p *gcp) uploadBlob(ctx context.Context, source ObjectSource, key, image string) (string, string, error) {
 	blob := image + ".tar.gz"
 	ctx = log.WithValues(ctx, "bucket", p.pubCfg.Bucket, "key", key, "blob", blob)
 
@@ -886,7 +890,7 @@ func (p *gcp) Configure(rawCfg map[string]any) error {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ArtifactSource](p, &p.source, p.pubCfg.Source)
+	err = p.base.RegisterRef[ObjectSource](p, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}

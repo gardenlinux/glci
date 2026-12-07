@@ -103,9 +103,8 @@ type ManifestDestination struct {
 }
 
 // BuildComponentDescriptor generates a component desciptor that includes all data except the results of the publishing process.
-func BuildComponentDescriptor(ctx context.Context, source cloudprovider.ArtifactSource, manifestDestinations []ManifestDestination,
-	projectRepository, provider string, responsibles []string, ocmTarget cloudprovider.OCMTarget, aliases map[string][]string, glciVersion,
-	version, commit string,
+func BuildComponentDescriptor(ctx context.Context, manifestDestinations []ManifestDestination, projectRepository, provider string,
+	responsibles []string, ocmTarget cloudprovider.OCMTarget, aliases map[string][]string, glciVersion, version, commit string,
 ) (*ComponentDescriptor, error) {
 	log.Debug(ctx, "Building component descriptor")
 
@@ -151,7 +150,7 @@ func BuildComponentDescriptor(ctx context.Context, source cloudprovider.Artifact
 	fetchPackages := concurrency.NewActivitySync(ctx)
 	for i, md := range manifestDestinations {
 		fetchPackages.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
-			pkgs, err := getPackages(ctx, source, md.Manifest)
+			pkgs, err := getPackages(ctx, md.Target.PrimarySource(), md.Manifest)
 			if err != nil {
 				return nil, fmt.Errorf("cannot list packages for %s: %w", md.Manifest.Flavor, err)
 			}
@@ -261,16 +260,16 @@ func BuildComponentDescriptor(ctx context.Context, source cloudprovider.Artifact
 	return descriptor, nil
 }
 
-func getPackages(ctx context.Context, source cloudprovider.ArtifactSource, manifest *gardenlinux.Manifest) ([]nameVersion, error) {
+func getPackages(ctx context.Context, source cloudprovider.ObjectSource, manifest *gardenlinux.Manifest) ([]nameVersion, error) {
 	log.Debug(ctx, "Getting packages")
 
-	manifestPath, err := manifest.PathBySuffix(".manifest")
+	manifestPath, err := manifest.ObjectRefBySuffix(".manifest")
 	if err != nil {
 		return nil, fmt.Errorf("missing packagae manifest: %w", err)
 	}
 
 	var packageManifest io.ReadCloser
-	packageManifest, err = source.GetObject(ctx, manifestPath.S3Key)
+	packageManifest, err = source.Get(ctx, manifestPath.Key)
 	if err != nil {
 		return nil, fmt.Errorf("cannot get package manifest: %w", err)
 	}

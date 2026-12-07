@@ -50,7 +50,7 @@ func init() {
 	env.Clean("AWS_")
 	env.Clean("_X_AMZN_")
 
-	module.RegisterImpl(ArtifactSourceCategory, "AWS", func(b *module.Base) ArtifactSource {
+	module.RegisterImpl(ObjectSourceCategory, "AWS", func(b *module.Base) ObjectSource {
 		return &awsSource{
 			base: b,
 		}
@@ -85,6 +85,10 @@ func (*awsTarget) DestinationKeys() []string {
 	return []string{"default"}
 }
 
+func (p *awsTarget) PrimarySource() ObjectSource {
+	return p.source
+}
+
 type awsSource struct {
 	base *module.Base
 
@@ -104,8 +108,8 @@ type awsTarget struct {
 	base *module.Base
 
 	credsSource credsprovider.CredsSource
-	source      ArtifactSource
-	sourceChina ArtifactSource
+	source      ObjectSource
+	sourceChina MirrorObjectSource
 
 	pubCfg      awsPublishingConfig
 	enableChina bool
@@ -376,17 +380,17 @@ func (p *awsTarget) RequiredReplications(manifest *gardenlinux.Manifest) ([]Repl
 		return nil, nil
 	}
 
-	imagePath, err := manifest.PathBySuffix(".raw")
+	imagePath, err := manifest.ObjectRefBySuffix(".raw")
 	if err != nil {
 		return nil, err
 	}
 
 	return []Replication{{
-		Origin:        p.source,
-		OriginID:      p.pubCfg.Source,
-		Destination:   p.sourceChina,
-		DestinationID: p.pubCfg.SourceChina,
-		Key:           imagePath.S3Key,
+		Origin:   p.source,
+		OriginID: p.pubCfg.Source,
+		Mirror:   p.sourceChina,
+		MirrorID: p.pubCfg.SourceChina,
+		Key:      imagePath.Key,
 	}}, nil
 }
 
@@ -407,90 +411,7 @@ func (*awsTarget) architecture(arch gardenlinux.Architecture) (ec2types.Architec
 	}
 }
 
-func (p *awsSource) Repository() string {
-	return p.srcCfg.Bucket
-}
-
-func (p *awsSource) GetObjectURL(ctx context.Context, key string) (string, error) {
-	if p.s3Client == nil {
-		return "", errors.New("config not set")
-	}
-	log.Debug(ctx, "Getting presigned URL", "bucket", p.srcCfg.Bucket, "key", key)
-	var presigned *signer.PresignedHTTPRequest
-	err := p.retrier.Do(ctx, "presign get object", func(ctx context.Context) error {
-		presignClient := s3.NewPresignClient(p.s3Client, func(o *s3.PresignOptions) {
-			o.Expires = time.Hour * 7
-		})
-		var inErr error
-		presigned, inErr = presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
-			Bucket: &p.srcCfg.Bucket,
-			Key:    &key,
-		})
-		if inErr != nil {
-			return fmt.Errorf("cannot get presigned URL: %w", inErr)
-		}
-
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-
-	return presigned.URL, nil
-}
-
-func (p *awsSource) GetObjectAccess(_ context.Context, key string) (access.Spec, error) {
-	return access.S3(p.srcCfg.Bucket, key), nil
-}
-
-func (p *awsSource) GetObjectProperties(ctx context.Context, key string) (ObjectProperties, error) {
-	if p.s3Client == nil {
-		return ObjectProperties{}, errors.New("config not set")
-	}
-	log.Debug(ctx, "Heading object", "bucket", p.srcCfg.Bucket, "key", key)
-	var r *s3.HeadObjectOutput
-	err := p.retrier.Do(ctx, "head object", func(ctx context.Context) error {
-		var inErr error
-		r, inErr = p.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
-			Bucket: &p.srcCfg.Bucket,
-			Key:    &key,
-		})
-		if inErr != nil {
-			_, ok := errors.AsType[*s3types.NotFound](inErr)
-			if ok {
-				inErr = &KeyNotFoundError{
-					err: inErr,
-				}
-			}
-
-			return fmt.Errorf("cannot head object %s from bucket %s: %w", key, p.srcCfg.Bucket, inErr)
-		}
-
-		return nil
-	})
-	if err != nil {
-		return ObjectProperties{}, err
-	}
-	if r.ContentLength == nil {
-		return ObjectProperties{}, fmt.Errorf("cannot head object %s from bucket %s: missing content length", key, p.srcCfg.Bucket)
-	}
-
-	properties := ObjectProperties{
-		Size: *r.ContentLength,
-	}
-	if r.ContentType != nil {
-		properties.ContentType = *r.ContentType
-	}
-	if r.ETag != nil {
-		properties.Hash = ObjectHash{
-			ETag: strings.Trim(*r.ETag, "\""),
-		}
-	}
-
-	return properties, nil
-}
-
-func (p *awsSource) GetObject(ctx context.Context, key string) (io.ReadCloser, error) {
+func (p *awsSource) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	if p.s3Client == nil {
 		return nil, errors.New("config not set")
 	}
@@ -536,10 +457,10 @@ func (s awsContentSource) Open(ctx context.Context, offset int64, identity strin
 			}
 		}
 
-		return guard.Content{}, err
+		return guard.Content{}, fmt.Errorf("cannot get object %s from bucket %s: %w", s.key, s.bucket, err)
 	}
 	if output.Body == nil {
-		return guard.Content{}, errors.New("missing body")
+		return guard.Content{}, fmt.Errorf("cannot get object %s from bucket %s: missing body", s.key, s.bucket)
 	}
 
 	content := guard.Content{
@@ -557,22 +478,235 @@ func (s awsContentSource) Open(ctx context.Context, offset int64, identity strin
 	return content, nil
 }
 
-func (p *awsSource) PutObject(ctx context.Context, key string, object io.Reader, contentType string, hash ObjectHash) (ObjectHash, error) {
+func (p *awsSource) GetProperties(ctx context.Context, key string) (ObjectProperties, error) {
+	properties, err := p.getS3Properties(ctx, key)
+	if err != nil {
+		return ObjectProperties{}, err
+	}
+
+	return properties.ObjectProperties, nil
+}
+
+func (p *awsSource) GetAccess(_ context.Context, key string) (access.Spec, error) {
+	return access.S3(p.srcCfg.Bucket, key), nil
+}
+
+func (*awsSource) CanProvideURLs() bool {
+	return true
+}
+
+func (p *awsSource) GetURL(ctx context.Context, key string) (string, error) {
 	if p.s3Client == nil {
-		return ObjectHash{}, errors.New("config not set")
+		return "", errors.New("config not set")
+	}
+	log.Debug(ctx, "Getting presigned URL", "bucket", p.srcCfg.Bucket, "key", key)
+	var presigned *signer.PresignedHTTPRequest
+	err := p.retrier.Do(ctx, "presign get object", func(ctx context.Context) error {
+		presignClient := s3.NewPresignClient(p.s3Client, func(o *s3.PresignOptions) {
+			o.Expires = time.Hour * 7
+		})
+		var inErr error
+		presigned, inErr = presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
+			Bucket: &p.srcCfg.Bucket,
+			Key:    &key,
+		})
+		if inErr != nil {
+			return fmt.Errorf("cannot get presigned URL: %w", inErr)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+
+	return presigned.URL, nil
+}
+
+type s3Properties struct {
+	ObjectProperties
+
+	ETag string
+}
+
+func (p *awsSource) HasCopy(ctx context.Context, origin ObjectSource, key string) (bool, error) {
+	properties, err := p.getS3Properties(ctx, key)
+	if err != nil {
+		_, ok := errors.AsType[*KeyNotFoundError](err)
+		if ok {
+			return false, nil
+		}
+
+		return false, fmt.Errorf("cannot get mirror object properties: %w", err)
+	}
+
+	var originProperties s3Properties
+	originProperties, err = p.getOriginS3Properties(ctx, origin, key)
+	if err != nil {
+		return false, fmt.Errorf("cannot get origin object properties: %w", err)
+	}
+
+	if originProperties.ContentType != properties.ContentType || originProperties.Size != properties.Size {
+		return false, nil
+	}
+
+	return originProperties.ETag != "" && originProperties.ETag == properties.ETag, nil
+}
+
+func (p *awsSource) getS3Properties(ctx context.Context, key string) (s3Properties, error) {
+	if p.s3Client == nil {
+		return s3Properties{}, errors.New("config not set")
+	}
+	log.Debug(ctx, "Heading object", "bucket", p.srcCfg.Bucket, "key", key)
+	var r *s3.HeadObjectOutput
+	err := p.retrier.Do(ctx, "head object", func(ctx context.Context) error {
+		var inErr error
+		r, inErr = p.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: &p.srcCfg.Bucket,
+			Key:    &key,
+		})
+		if inErr != nil {
+			_, ok := errors.AsType[*s3types.NotFound](inErr)
+			if ok {
+				inErr = &KeyNotFoundError{
+					err: inErr,
+				}
+			}
+
+			return fmt.Errorf("cannot head object %s from bucket %s: %w", key, p.srcCfg.Bucket, inErr)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return s3Properties{}, err
+	}
+	if r.ContentLength == nil {
+		return s3Properties{}, fmt.Errorf("cannot head object %s from bucket %s: missing content length", key, p.srcCfg.Bucket)
+	}
+
+	properties := s3Properties{
+		Size: *r.ContentLength,
+	}
+	if r.ContentType != nil {
+		properties.ContentType = *r.ContentType
+	}
+	if r.ETag != nil {
+		properties.ETag = strings.Trim(*r.ETag, "\"")
+	}
+
+	return properties, nil
+}
+
+func (p *awsSource) CopyFrom(ctx context.Context, origin ObjectSource, key string) error {
+	originProperties, err := p.getOriginS3Properties(ctx, origin, key)
+	if err != nil {
+		return fmt.Errorf("cannot get origin object properties: %w", err)
+	}
+
+	var object io.ReadCloser
+	object, err = origin.Get(ctx, key)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = object.Close()
+	}()
+
+	err = p.put(ctx, key, object, originProperties.ContentType, originProperties.ETag)
+	if err != nil {
+		return err
+	}
+
+	err = object.Close()
+	if err != nil {
+		return fmt.Errorf("cannot close object: %w", err)
+	}
+
+	return nil
+}
+
+type s3PropertiesSource interface {
+	getS3Properties(ctx context.Context, key string) (s3Properties, error)
+}
+
+func (*awsSource) getOriginS3Properties(ctx context.Context, origin ObjectSource, key string) (s3Properties, error) {
+	s3Origin, ok := origin.(s3PropertiesSource)
+	if ok {
+		return s3Origin.getS3Properties(ctx, key)
+	}
+
+	properties, err := origin.GetProperties(ctx, key)
+	if err != nil {
+		return s3Properties{}, err
+	}
+
+	return s3Properties{
+		ObjectProperties: properties,
+	}, nil
+}
+
+func (p *awsSource) Delete(ctx context.Context, key string, steamroll bool) error {
+	if p.s3Client == nil {
+		return errors.New("config not set")
+	}
+
+	log.Debug(ctx, "Heading object", "bucket", p.srcCfg.Bucket, "key", key)
+	err := p.retrier.Do(ctx, "head object", func(ctx context.Context) error {
+		_, inErr := p.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: &p.srcCfg.Bucket,
+			Key:    &key,
+		})
+		if inErr != nil {
+			return fmt.Errorf("cannot head object %s from bucket %s: %w", key, p.srcCfg.Bucket, inErr)
+		}
+
+		return nil
+	})
+	if err != nil {
+		_, ok := errors.AsType[*s3types.NotFound](err)
+		if steamroll && ok {
+			log.Debug(ctx, "Object not found but the steamroller keeps going")
+			return nil
+		}
+
+		return err
+	}
+
+	log.Debug(ctx, "Deleting object", "bucket", p.srcCfg.Bucket, "key", key)
+	return p.retrier.Do(ctx, "delete object", func(ctx context.Context) error {
+		_, inErr := p.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: &p.srcCfg.Bucket,
+			Key:    &key,
+		})
+		if inErr != nil {
+			return fmt.Errorf("cannot delete object %s from bucket %s: %w", key, p.srcCfg.Bucket, inErr)
+		}
+
+		return nil
+	})
+}
+
+func (p *awsSource) Put(ctx context.Context, key string, object io.Reader, contentType string) error {
+	return p.put(ctx, key, object, contentType, "")
+}
+
+func (p *awsSource) put(ctx context.Context, key string, object io.Reader, contentType, expectedETag string) error {
+	if p.s3Client == nil {
+		return errors.New("config not set")
 	}
 
 	obj, err := guard.NewRangeSource(object)
 	if err != nil {
 		_, ok := errors.AsType[*guard.NotRangeableError](err)
 		if !ok {
-			return ObjectHash{}, fmt.Errorf("cannot open object: %w", err)
+			return fmt.Errorf("cannot open object: %w", err)
 		}
 
 		var data []byte
 		data, err = io.ReadAll(object)
 		if err != nil {
-			return ObjectHash{}, fmt.Errorf("cannot read object: %w", err)
+			return fmt.Errorf("cannot read object: %w", err)
 		}
 
 		obj = guard.NewBufferRangeSource(data)
@@ -585,33 +719,28 @@ func (p *awsSource) PutObject(ctx context.Context, key string, object io.Reader,
 	ctx = log.WithValues(ctx, "bucket", p.srcCfg.Bucket, "key", key, "size", size)
 
 	log.Debug(ctx, "Putting object")
-	var eTag string
 	if size <= multipartThreshold {
-		eTag, err = p.putObjectSinglepart(ctx, key, obj, size, contentType, hash.ETag)
+		err = p.putSinglepart(ctx, key, obj, size, contentType, expectedETag)
 	} else {
-		eTag, err = p.putObjectMultipart(ctx, key, obj, size, contentType, hash.ETag)
+		err = p.putMultipart(ctx, key, obj, size, contentType, expectedETag)
 	}
 	if err != nil {
-		return ObjectHash{}, fmt.Errorf("cannot put object %s to bucket %s: %w", key, p.srcCfg.Bucket, err)
+		return fmt.Errorf("cannot put object %s to bucket %s: %w", key, p.srcCfg.Bucket, err)
 	}
 
 	err = obj.Close()
 	if err != nil {
-		return ObjectHash{}, fmt.Errorf("cannot close object: %w", err)
+		return fmt.Errorf("cannot close object: %w", err)
 	}
 
-	return ObjectHash{
-		SHA256: hash.SHA256,
-		ETag:   eTag,
-	}, nil
+	return nil
 }
 
-func (p *awsSource) putObjectSinglepart(ctx context.Context, key string, object guard.RangeSource, size int64, contentType,
-	expectedETag string,
-) (string, error) {
+func (p *awsSource) putSinglepart(ctx context.Context, key string, object guard.RangeSource, size int64, contentType, expectedETag string,
+) error {
 	reader, err := object.OpenRange(ctx, 0, size)
 	if err != nil {
-		return "", fmt.Errorf("cannot open object: %w", err)
+		return fmt.Errorf("cannot open object: %w", err)
 	}
 	defer func() {
 		_ = reader.Close()
@@ -646,19 +775,19 @@ func (p *awsSource) putObjectSinglepart(ctx context.Context, key string, object 
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return err
 	}
 
 	if expectedETag != "" && expectedETag != eTag {
-		return "", fmt.Errorf("uploaded object has wrong ETag, expected %q, got %q", expectedETag, eTag)
+		return fmt.Errorf("uploaded object has wrong ETag, expected %q, got %q", expectedETag, eTag)
 	}
 
 	err = reader.Close()
 	if err != nil {
-		return "", fmt.Errorf("cannot close object: %w", err)
+		return fmt.Errorf("cannot close object: %w", err)
 	}
 
-	return eTag, nil
+	return nil
 }
 
 type invalidUploadError struct{}
@@ -690,18 +819,16 @@ func (d *invalidUploadAwareDecider) NextRetry(err error) (time.Duration, bool) {
 	return d.decider.NextRetry(err)
 }
 
-func (p *awsSource) putObjectMultipart(ctx context.Context, key string, object guard.RangeSource, size int64, contentType,
-	expectedETag string,
-) (string, error) {
+func (p *awsSource) putMultipart(ctx context.Context, key string, object guard.RangeSource, size int64, contentType, expectedETag string,
+) error {
 	if size > multipartMaxParts*multipartPartSize {
-		return "", fmt.Errorf("object of size %d bytes requires too many parts", size)
+		return fmt.Errorf("object of size %d bytes requires too many parts", size)
 	}
 
 	numParts := int((size + multipartPartSize - 1) / multipartPartSize)
 	ctx = log.WithValues(ctx, "totalParts", numParts)
 
-	var eTag string
-	err := guard.NewRetrier(invalidUploadAwarePolicy{
+	return guard.NewRetrier(invalidUploadAwarePolicy{
 		policy: guard.DelegatingRetryPolicy{},
 	}, guard.DelegatingTimeoutPolicy{}).Do(ctx, "put object", func(ctx context.Context) error {
 		var uploadID string
@@ -765,19 +892,8 @@ func (p *awsSource) putObjectMultipart(ctx context.Context, key string, object g
 			}
 		}
 
-		eTag, inErr = p.completeUpload(ctx, key, uploadID, parts, size)
-		if inErr != nil {
-			return inErr
-		}
-		eTag = strings.Trim(eTag, "\"")
-
-		return inErr
+		return p.completeUpload(ctx, key, uploadID, parts, size)
 	})
-	if err != nil {
-		return "", err
-	}
-
-	return eTag, nil
 }
 
 func (p *awsSource) findResumableUpload(ctx context.Context, key string, numParts int, size int64) (string, []s3types.CompletedPart, int,
@@ -1052,12 +1168,11 @@ func (p *awsSource) abortUpload(ctx context.Context, key, uploadID string) error
 	})
 }
 
-func (p *awsSource) completeUpload(ctx context.Context, key, uploadID string, parts []s3types.CompletedPart, size int64) (string, error) {
+func (p *awsSource) completeUpload(ctx context.Context, key, uploadID string, parts []s3types.CompletedPart, size int64) error {
 	log.Debug(ctx, "Completing multipart upload")
-	var r *s3.CompleteMultipartUploadOutput
-	err := p.retrier.Do(ctx, "complete multipart upload", func(ctx context.Context) error {
-		var inErr error
-		r, inErr = p.s3Client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+
+	return p.retrier.Do(ctx, "complete multipart upload", func(ctx context.Context) error {
+		_, inErr := p.s3Client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 			Bucket:        &p.srcCfg.Bucket,
 			Key:           &key,
 			UploadId:      &uploadID,
@@ -1068,55 +1183,6 @@ func (p *awsSource) completeUpload(ctx context.Context, key, uploadID string, pa
 		})
 		if inErr != nil {
 			return fmt.Errorf("cannot complete multipart upload: %w", inErr)
-		}
-
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	if r.ETag == nil {
-		return "", errors.New("cannot complete multipart upload: missing ETag")
-	}
-
-	return *r.ETag, nil
-}
-
-func (p *awsSource) DeleteObject(ctx context.Context, key string, steamroll bool) error {
-	if p.s3Client == nil {
-		return errors.New("config not set")
-	}
-
-	log.Debug(ctx, "Heading object", "bucket", p.srcCfg.Bucket, "key", key)
-	err := p.retrier.Do(ctx, "head object", func(ctx context.Context) error {
-		_, inErr := p.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
-			Bucket: &p.srcCfg.Bucket,
-			Key:    &key,
-		})
-		if inErr != nil {
-			return fmt.Errorf("cannot head object %s from bucket %s: %w", key, p.srcCfg.Bucket, inErr)
-		}
-
-		return nil
-	})
-	if err != nil {
-		_, ok := errors.AsType[*s3types.NotFound](err)
-		if steamroll && ok {
-			log.Debug(ctx, "Object not found but the steamroller keeps going")
-			return nil
-		}
-
-		return err
-	}
-
-	log.Debug(ctx, "Deleting object", "bucket", p.srcCfg.Bucket, "key", key)
-	return p.retrier.Do(ctx, "delete object", func(ctx context.Context) error {
-		_, inErr := p.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
-			Bucket: &p.srcCfg.Bucket,
-			Key:    &key,
-		})
-		if inErr != nil {
-			return fmt.Errorf("cannot delete object %s from bucket %s: %w", key, p.srcCfg.Bucket, inErr)
 		}
 
 		return nil
@@ -1180,8 +1246,8 @@ func (p *awsTarget) Publish(ctx context.Context, flavor string, manifest *garden
 	}
 
 	image := p.imageName(flavor, manifest.Version, manifest.BuildCommittish)
-	var imagePath gardenlinux.S3ReleaseFile
-	imagePath, err = manifest.PathBySuffix(".raw")
+	var imagePath gardenlinux.ObjectRef
+	imagePath, err = manifest.ObjectRefBySuffix(".raw")
 	if err != nil {
 		return nil, fmt.Errorf("missing image: %w", err)
 	}
@@ -1208,7 +1274,7 @@ func (p *awsTarget) Publish(ctx context.Context, flavor string, manifest *garden
 	publish.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
 		ctx = log.WithValues(ctx, "cloud", "public")
 
-		images, inErr := p.publish(ctx, p.source, imagePath.S3Key, image, tags, arch, requireUEFI, uefiData, false)
+		images, inErr := p.publish(ctx, p.source, imagePath.Key, image, tags, arch, requireUEFI, uefiData, false)
 		if inErr != nil {
 			return nil, inErr
 		}
@@ -1223,12 +1289,12 @@ func (p *awsTarget) Publish(ctx context.Context, flavor string, manifest *garden
 		publish.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
 			ctx = log.WithValues(ctx, "cloud", "china")
 
-			source := p.sourceChina
+			var source ObjectSource = p.sourceChina
 			if source == nil {
 				source = p.source
 			}
 
-			images, inErr := p.publish(ctx, source, imagePath.S3Key, image, tags, arch, requireUEFI, uefiData, true)
+			images, inErr := p.publish(ctx, source, imagePath.Key, image, tags, arch, requireUEFI, uefiData, true)
 			if inErr != nil {
 				return nil, inErr
 			}
@@ -1250,7 +1316,7 @@ func (p *awsTarget) Publish(ctx context.Context, flavor string, manifest *garden
 	}, nil
 }
 
-func (p *awsTarget) publish(ctx context.Context, source ArtifactSource, key, image string, tags []ec2types.Tag,
+func (p *awsTarget) publish(ctx context.Context, source ObjectSource, key, image string, tags []ec2types.Tag,
 	arch ec2types.ArchitectureValues, requireUEFI bool, uefiData *string, china bool,
 ) ([]awsPublishedImage, error) {
 	cld := "public"
@@ -1370,7 +1436,7 @@ func (p *awsTarget) prepareTags(manifest *gardenlinux.Manifest) []ec2types.Tag {
 	return tags
 }
 
-func (*awsTarget) prepareSecureBoot(ctx context.Context, source ArtifactSource, manifest *gardenlinux.Manifest) (bool, bool, *string, error,
+func (*awsTarget) prepareSecureBoot(ctx context.Context, source ObjectSource, manifest *gardenlinux.Manifest) (bool, bool, *string, error,
 ) {
 	var uefiData *string
 
@@ -1378,13 +1444,13 @@ func (*awsTarget) prepareSecureBoot(ctx context.Context, source ArtifactSource, 
 		fetchCertificates := concurrency.NewActivity(ctx)
 
 		fetchCertificates.Go(func(ctx context.Context) error {
-			efivarsFile, inErr := manifest.PathBySuffix(".secureboot.aws-efivars")
+			efivarsFile, inErr := manifest.ObjectRefBySuffix(".secureboot.aws-efivars")
 			if inErr != nil {
 				return fmt.Errorf("missing efivars: %w", inErr)
 			}
 
 			var efivars []byte
-			efivars, inErr = getObjectBytes(ctx, source, efivarsFile.S3Key)
+			efivars, inErr = getObjectBytes(ctx, source, efivarsFile.Key)
 			if inErr != nil {
 				return fmt.Errorf("cannot get efivars: %w", inErr)
 			}
@@ -1402,8 +1468,13 @@ func (*awsTarget) prepareSecureBoot(ctx context.Context, source ArtifactSource, 
 	return manifest.RequireUEFI, manifest.SecureBoot, uefiData, nil
 }
 
-func (p *awsTarget) importSnapshot(ctx context.Context, source ArtifactSource, key, image string, china bool) (string, error) {
-	bucket := source.Repository()
+func (p *awsTarget) importSnapshot(ctx context.Context, source ObjectSource, key, image string, china bool) (string, error) {
+	s3Source, ok := source.(*awsSource)
+	if !ok {
+		return "", errors.New("source is not an S3 source")
+	}
+
+	bucket := s3Source.srcCfg.Bucket
 	ctx = log.WithValues(ctx, "key", key)
 
 	log.Info(ctx, "Importing snapshot")
@@ -2027,13 +2098,13 @@ func (p *awsTarget) Configure(rawCfg map[string]any) error {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ArtifactSource](p, &p.source, p.pubCfg.Source)
+	err = p.base.RegisterRef[ObjectSource](p, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}
 
 	if p.pubCfg.SourceChina != "" {
-		err = p.base.RegisterRef[ArtifactSource](p, &p.sourceChina, p.pubCfg.SourceChina)
+		err = p.base.RegisterRef[MirrorObjectSource](p, &p.sourceChina, p.pubCfg.SourceChina)
 		if err != nil {
 			return fmt.Errorf("cannot register source: %w", err)
 		}

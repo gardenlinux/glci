@@ -105,7 +105,7 @@ func (p *rbscTarget) Publish(ctx context.Context, flavor string, manifest *garde
 			var inErr error
 			objectDescriptors[i], objectFiles[i], inErr = p.addObject(ctx, store, path, arch)
 			if inErr != nil {
-				return fmt.Errorf("cannot add object %s: %w", path.S3Key, inErr)
+				return fmt.Errorf("cannot add object %s: %w", path.Key, inErr)
 			}
 
 			return nil
@@ -190,16 +190,16 @@ func (p *rbscTarget) Publish(ctx context.Context, flavor string, manifest *garde
 	}, nil
 }
 
-func (p *rbscTarget) addObject(ctx context.Context, store *orasfile.Store, path gardenlinux.S3ReleaseFile, arch string) (
+func (p *rbscTarget) addObject(ctx context.Context, store *orasfile.Store, path gardenlinux.ObjectRef, arch string) (
 	specsv1.Descriptor, string, error,
 ) {
-	properties, err := p.source.GetObjectProperties(ctx, path.S3Key)
+	properties, err := p.source.GetProperties(ctx, path.Key)
 	if err != nil {
 		return specsv1.Descriptor{}, "", fmt.Errorf("cannot get object properties: %w", err)
 	}
 
 	var f string
-	f, err = getObjectFile(ctx, p.source, path.S3Key)
+	f, err = getObjectFile(ctx, p.source, path.Key)
 	if err != nil {
 		return specsv1.Descriptor{}, "", fmt.Errorf("cannot download object: %w", err)
 	}

@@ -69,14 +69,18 @@ func (*azure) DestinationKeys() []string {
 	return []string{"default"}
 }
 
+func (p *azure) PrimarySource() ObjectSource {
+	return p.source
+}
+
 type azure struct {
 	nonFusableTarget
 
 	base *module.Base
 
 	credsSource credsprovider.CredsSource
-	source      ArtifactSource
-	sourceChina ArtifactSource
+	source      ObjectSource
+	sourceChina MirrorObjectSource
 
 	pubCfg      azurePublishingConfig
 	enableChina bool
@@ -436,17 +440,17 @@ func (p *azure) RequiredReplications(manifest *gardenlinux.Manifest) ([]Replicat
 		return nil, nil
 	}
 
-	imagePath, err := manifest.PathBySuffix(".vhd")
+	imagePath, err := manifest.ObjectRefBySuffix(".vhd")
 	if err != nil {
 		return nil, err
 	}
 
 	return []Replication{{
-		Origin:        p.source,
-		OriginID:      p.pubCfg.Source,
-		Destination:   p.sourceChina,
-		DestinationID: p.pubCfg.SourceChina,
-		Key:           imagePath.S3Key,
+		Origin:   p.source,
+		OriginID: p.pubCfg.Source,
+		Mirror:   p.sourceChina,
+		MirrorID: p.pubCfg.SourceChina,
+		Key:      imagePath.Key,
 	}}, nil
 }
 
@@ -545,8 +549,8 @@ func (p *azure) Publish(ctx context.Context, flavor string, manifest *gardenlinu
 	if err != nil {
 		return nil, fmt.Errorf("invalid version %s: %w", manifest.Version, err)
 	}
-	var imagePath gardenlinux.S3ReleaseFile
-	imagePath, err = manifest.PathBySuffix(".vhd")
+	var imagePath gardenlinux.ObjectRef
+	imagePath, err = manifest.ObjectRefBySuffix(".vhd")
 	if err != nil {
 		return nil, fmt.Errorf("missing image: %w", err)
 	}
@@ -573,7 +577,7 @@ func (p *azure) Publish(ctx context.Context, flavor string, manifest *gardenlinu
 	publish.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
 		ctx = log.WithValues(ctx, "cloud", "public")
 
-		images, inErr := p.publish(ctx, flavor, p.source, imagePath.S3Key, image, imageVersion, arch, bios, secureBoot, pk, kek, db, false)
+		images, inErr := p.publish(ctx, flavor, p.source, imagePath.Key, image, imageVersion, arch, bios, secureBoot, pk, kek, db, false)
 		if inErr != nil {
 			return nil, inErr
 		}
@@ -588,12 +592,12 @@ func (p *azure) Publish(ctx context.Context, flavor string, manifest *gardenlinu
 		publish.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
 			ctx = log.WithValues(ctx, "cloud", "china")
 
-			source := p.sourceChina
+			var source ObjectSource = p.sourceChina
 			if source == nil {
 				source = p.source
 			}
 
-			images, inErr := p.publish(ctx, flavor, source, imagePath.S3Key, image, imageVersion, arch, bios, secureBoot, pk, kek, db,
+			images, inErr := p.publish(ctx, flavor, source, imagePath.Key, image, imageVersion, arch, bios, secureBoot, pk, kek, db,
 				true)
 			if inErr != nil {
 				return nil, inErr
@@ -617,7 +621,7 @@ func (p *azure) Publish(ctx context.Context, flavor string, manifest *gardenlinu
 	}, nil
 }
 
-func (p *azure) publish(ctx context.Context, flavor string, source ArtifactSource, key, image, imageVersion string,
+func (p *azure) publish(ctx context.Context, flavor string, source ObjectSource, key, image, imageVersion string,
 	arch armcompute.Architecture, bios, secureBoot bool, pk, kek, db string, china bool,
 ) ([]azurePublishedImage, error) {
 	cld := "public"
@@ -776,7 +780,7 @@ func (p *azure) publish(ctx context.Context, flavor string, source ArtifactSourc
 	return outputImages, nil
 }
 
-func (*azure) prepareSecureBoot(ctx context.Context, source ArtifactSource, manifest *gardenlinux.Manifest) (bool, bool, string, string,
+func (*azure) prepareSecureBoot(ctx context.Context, source ObjectSource, manifest *gardenlinux.Manifest) (bool, bool, string, string,
 	string, error,
 ) {
 	var pk, kek, db string
@@ -785,13 +789,13 @@ func (*azure) prepareSecureBoot(ctx context.Context, source ArtifactSource, mani
 		fetchCertificates := concurrency.NewActivity(ctx)
 
 		fetchCertificates.Go(func(ctx context.Context) error {
-			pkFile, inErr := manifest.PathBySuffix(".secureboot.pk.der")
+			pkFile, inErr := manifest.ObjectRefBySuffix(".secureboot.pk.der")
 			if inErr != nil {
 				return fmt.Errorf("missing secureboot PK: %w", inErr)
 			}
 
 			var rawPK []byte
-			rawPK, inErr = getObjectBytes(ctx, source, pkFile.S3Key)
+			rawPK, inErr = getObjectBytes(ctx, source, pkFile.Key)
 			if inErr != nil {
 				return fmt.Errorf("cannot get PK: %w", inErr)
 			}
@@ -801,13 +805,13 @@ func (*azure) prepareSecureBoot(ctx context.Context, source ArtifactSource, mani
 		})
 
 		fetchCertificates.Go(func(ctx context.Context) error {
-			kekFile, inErr := manifest.PathBySuffix(".secureboot.kek.der")
+			kekFile, inErr := manifest.ObjectRefBySuffix(".secureboot.kek.der")
 			if inErr != nil {
 				return fmt.Errorf("missing KEK: %w", inErr)
 			}
 
 			var rawKEK []byte
-			rawKEK, inErr = getObjectBytes(ctx, source, kekFile.S3Key)
+			rawKEK, inErr = getObjectBytes(ctx, source, kekFile.Key)
 			if inErr != nil {
 				return fmt.Errorf("cannot get KEK: %w", inErr)
 			}
@@ -817,13 +821,13 @@ func (*azure) prepareSecureBoot(ctx context.Context, source ArtifactSource, mani
 		})
 
 		fetchCertificates.Go(func(ctx context.Context) error {
-			dbFile, inErr := manifest.PathBySuffix(".secureboot.db.der")
+			dbFile, inErr := manifest.ObjectRefBySuffix(".secureboot.db.der")
 			if inErr != nil {
 				return fmt.Errorf("missing DB: %w", inErr)
 			}
 
 			var rawDB []byte
-			rawDB, inErr = getObjectBytes(ctx, source, dbFile.S3Key)
+			rawDB, inErr = getObjectBytes(ctx, source, dbFile.Key)
 			if inErr != nil {
 				return fmt.Errorf("cannot get DB: %w", inErr)
 			}
@@ -968,9 +972,9 @@ func (p *azure) createImageDefinition(ctx context.Context, imageDefinition, flav
 	return nil
 }
 
-func (p *azure) importBlob(ctx context.Context, source ArtifactSource, key, image string, china bool) (string, string, error) {
+func (p *azure) importBlob(ctx context.Context, source ObjectSource, key, image string, china bool) (string, string, error) {
 	blob := image + ".vhd"
-	properties, err := source.GetObjectProperties(ctx, key)
+	properties, err := source.GetProperties(ctx, key)
 	if err != nil {
 		return "", "", fmt.Errorf("cannot get object properties: %w", err)
 	}
@@ -978,7 +982,7 @@ func (p *azure) importBlob(ctx context.Context, source ArtifactSource, key, imag
 
 	log.Info(ctx, "Uploading blob")
 	var url string
-	url, err = source.GetObjectURL(ctx, key)
+	url, err = source.GetURL(ctx, key)
 	if err != nil {
 		return "", "", fmt.Errorf("cannot get image URL for %s: %w", key, err)
 	}
@@ -1847,13 +1851,13 @@ func (p *azure) Configure(rawCfg map[string]any) error {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ArtifactSource](p, &p.source, p.pubCfg.Source)
+	err = p.base.RegisterRef[ObjectSource](p, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}
 
 	if p.pubCfg.SourceChina != "" {
-		err = p.base.RegisterRef[ArtifactSource](p, &p.sourceChina, p.pubCfg.SourceChina)
+		err = p.base.RegisterRef[MirrorObjectSource](p, &p.sourceChina, p.pubCfg.SourceChina)
 		if err != nil {
 			return fmt.Errorf("cannot register source: %w", err)
 		}

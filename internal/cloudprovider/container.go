@@ -61,17 +61,17 @@ func (p *containerTarget) Publish(ctx context.Context, flavor string, manifest *
 	if err != nil {
 		return nil, err
 	}
-	var imagePath gardenlinux.S3ReleaseFile
-	imagePath, err = manifest.PathBySuffix(".oci")
+	var imagePath gardenlinux.ObjectRef
+	imagePath, err = manifest.ObjectRefBySuffix(".oci")
 	if err != nil {
 		return nil, fmt.Errorf("missing image: %w", err)
 	}
-	ctx = log.WithValues(ctx, "key", imagePath.S3Key, "repository", ref, "source", p.pubCfg.Source)
+	ctx = log.WithValues(ctx, "key", imagePath.Key, "repository", ref, "source", p.pubCfg.Source)
 
 	log.Info(ctx, "Publishing OCI container")
 
 	var archive string
-	archive, err = getObjectFile(ctx, p.source, imagePath.S3Key)
+	archive, err = getObjectFile(ctx, p.source, imagePath.Key)
 	if err != nil {
 		return nil, fmt.Errorf("cannot download OCI archive: %w", err)
 	}

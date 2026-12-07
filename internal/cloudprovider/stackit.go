@@ -52,6 +52,10 @@ func (*stackit) DestinationKeys() []string {
 	return []string{"default"}
 }
 
+func (p *stackit) PrimarySource() ObjectSource {
+	return p.source
+}
+
 type stackit struct {
 	nonFusableTarget
 	noReplicationsTarget
@@ -59,7 +63,7 @@ type stackit struct {
 	base *module.Base
 
 	credsSource credsprovider.CredsSource
-	source      ArtifactSource
+	source      ObjectSource
 
 	pubCfg stackitPublishingConfig
 
@@ -276,8 +280,8 @@ func (p *stackit) Publish(ctx context.Context, flavor string, manifest *gardenli
 	}
 
 	image := p.imageName(flavor, manifest.Version, manifest.BuildCommittish)
-	var imagePath gardenlinux.S3ReleaseFile
-	imagePath, err = manifest.PathBySuffix(".raw")
+	var imagePath gardenlinux.ObjectRef
+	imagePath, err = manifest.ObjectRefBySuffix(".raw")
 	if err != nil {
 		return nil, fmt.Errorf("missing image: %w", err)
 	}
@@ -305,7 +309,7 @@ func (p *stackit) Publish(ctx context.Context, flavor string, manifest *gardenli
 				return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot create image for region %s: %w", region, inErr))
 			}
 
-			inErr = p.putImageData(ctx, uploadURL, p.source, imagePath.S3Key)
+			inErr = p.putImageData(ctx, uploadURL, p.source, imagePath.Key)
 			if inErr != nil {
 				return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot upload image ID %s in region %s: %w", imageID, region, inErr))
 			}
@@ -384,16 +388,16 @@ func (p *stackit) createImage(ctx context.Context, region, image, arch string, r
 	return r.Id, r.UploadUrl, nil
 }
 
-func (p *stackit) putImageData(ctx context.Context, uploadURL string, source ArtifactSource, key string) error {
-	properties, err := source.GetObjectProperties(ctx, key)
+func (p *stackit) putImageData(ctx context.Context, uploadURL string, source ObjectSource, key string) error {
+	properties, err := source.GetProperties(ctx, key)
 	if err != nil {
-		return fmt.Errorf("cannot get properties of object %s: %w", key, err)
+		return fmt.Errorf("cannot get object properties: %w", err)
 	}
 
 	var obj io.ReadSeekCloser
 	obj, err = getSeekableObject(ctx, source, key)
 	if err != nil {
-		return fmt.Errorf("cannot get object %s: %w", key, err)
+		return fmt.Errorf("cannot get object: %w", err)
 	}
 	defer func() {
 		_ = obj.Close()
@@ -655,7 +659,7 @@ func (p *stackit) Configure(rawCfg map[string]any) error {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ArtifactSource](p, &p.source, p.pubCfg.Source)
+	err = p.base.RegisterRef[ObjectSource](p, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}

@@ -24,10 +24,10 @@ const (
 	statusPollInterval = time.Second * 3
 )
 
-// ArtifactSourceCategory is the module framework registry for ArtifactSource implementations.
+// ObjectSourceCategory is the module framework registry for ObjectSource implementations.
 //
 //nolint:gochecknoglobals // Required for automatic registration.
-var ArtifactSourceCategory = module.NewCategory[ArtifactSource]("source")
+var ObjectSourceCategory = module.NewCategory[ObjectSource]("source")
 
 // PublishingTargetCategory is the module framework registry for PublishingTarget implementations.
 //
@@ -39,86 +39,46 @@ var PublishingTargetCategory = module.NewCategory[PublishingTarget]("target")
 //nolint:gochecknoglobals // Required for automatic registration.
 var OCMTargetCategory = module.NewCategory[OCMTarget]("target")
 
-// ObjectProperties holds the system properties of an artifact object.
+// ObjectProperties holds the system properties of an object.
 type ObjectProperties struct {
 	Size        int64
 	ContentType string
-	Hash        ObjectHash
+	SHA256      string
 }
 
-// ObjectHash holds the opaque content identities of an artifact object, each field populated only when known.
-type ObjectHash struct {
-	SHA256 string
-	ETag   string
-}
-
-func (h ObjectHash) equal(hash ObjectHash) bool {
-	var numEqualFields int
-
-	if h.SHA256 != "" && hash.SHA256 != "" {
-		if h.SHA256 != hash.SHA256 {
-			return false
-		}
-		numEqualFields++
-	}
-
-	if h.ETag != "" && hash.ETag != "" {
-		if h.ETag != hash.ETag {
-			return false
-		}
-		numEqualFields++
-	}
-
-	return numEqualFields > 0
-}
-
-// ArtifactSource is a source of artifacts which can retrieve arbitrary objects as well as retrieve and publish manifests.
-type ArtifactSource interface {
+// ObjectSource is a source of objects.
+type ObjectSource interface {
 	module.Module
 
-	Repository() string
+	Get(ctx context.Context, key string) (io.ReadCloser, error)
+	GetProperties(ctx context.Context, key string) (ObjectProperties, error)
 
-	GetObjectURL(ctx context.Context, key string) (string, error)
-	GetObjectAccess(ctx context.Context, key string) (access.Spec, error)
-	GetObjectProperties(ctx context.Context, key string) (ObjectProperties, error)
-	GetObject(ctx context.Context, key string) (io.ReadCloser, error)
+	GetAccess(ctx context.Context, key string) (access.Spec, error)
 
-	PutObject(ctx context.Context, key string, object io.Reader, contentType string, hash ObjectHash) (ObjectHash, error)
-	DeleteObject(ctx context.Context, key string, steamroll bool) error
+	CanProvideURLs() bool
+	GetURL(ctx context.Context, key string) (string, error)
 }
 
-// ReplicateArtifact copies an artifact object under key from one artifact source to another.
-func ReplicateArtifact(ctx context.Context, origin, destination ArtifactSource, key string) error {
-	properties, err := origin.GetObjectProperties(ctx, key)
-	if err != nil {
-		return fmt.Errorf("cannot get properties of object %s: %w", key, err)
-	}
+// MirrorObjectSource is an object source that can hold verified copies of objects from other object sources.
+type MirrorObjectSource interface {
+	ObjectSource
 
-	var object io.ReadCloser
-	object, err = origin.GetObject(ctx, key)
-	if err != nil {
-		return fmt.Errorf("cannot get object %s: %w", key, err)
-	}
-	defer func() {
-		_ = object.Close()
-	}()
-
-	_, err = destination.PutObject(ctx, key, object, properties.ContentType, properties.Hash)
-	if err != nil {
-		return fmt.Errorf("cannot put object %s: %w", key, err)
-	}
-
-	err = object.Close()
-	if err != nil {
-		return fmt.Errorf("cannot close object: %w", err)
-	}
-
-	return nil
+	HasCopy(ctx context.Context, origin ObjectSource, key string) (bool, error)
+	CopyFrom(ctx context.Context, origin ObjectSource, key string) error
+	Delete(ctx context.Context, key string, steamroll bool) error
 }
 
-// GetManifest retrieves a manifest from an artifact source.
-func GetManifest(ctx context.Context, source ArtifactSource, key string) (*gardenlinux.Manifest, error) {
-	object, err := source.GetObject(ctx, key)
+// ObjectStore is a store of objects.
+type ObjectStore interface {
+	module.Module
+
+	Get(ctx context.Context, key string) (io.ReadCloser, error)
+	Put(ctx context.Context, key string, object io.Reader, contentType string) error
+}
+
+// GetManifest retrieves a manifest from an object store.
+func GetManifest(ctx context.Context, store ObjectStore, key string) (*gardenlinux.Manifest, error) {
+	object, err := store.Get(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -154,8 +114,8 @@ func GetManifest(ctx context.Context, source ArtifactSource, key string) (*garde
 	return manifest, nil
 }
 
-// PutManifest stores a manifest into an ArtifactSource.
-func PutManifest(ctx context.Context, source ArtifactSource, key string, manifest *gardenlinux.Manifest) error {
+// PutManifest stores a manifest into an object store.
+func PutManifest(ctx context.Context, store ObjectStore, key string, manifest *gardenlinux.Manifest) error {
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	defer func() {
@@ -171,14 +131,14 @@ func PutManifest(ctx context.Context, source ArtifactSource, key string, manifes
 		return fmt.Errorf("cannot encode manifest: %w", err)
 	}
 
-	_, err = source.PutObject(ctx, key, bytes.NewReader(buf.Bytes()), "text/yaml", ObjectHash{})
+	err = store.Put(ctx, key, bytes.NewReader(buf.Bytes()), "text/yaml")
 
 	return err
 }
 
-// GetGroupManifest retrieves a group manifest from an artifact source.
-func GetGroupManifest(ctx context.Context, source ArtifactSource, key string) (*gardenlinux.GroupManifest, error) {
-	object, err := source.GetObject(ctx, key)
+// GetGroupManifest retrieves a group manifest from an object store.
+func GetGroupManifest(ctx context.Context, store ObjectStore, key string) (*gardenlinux.GroupManifest, error) {
+	object, err := store.Get(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -214,8 +174,8 @@ func GetGroupManifest(ctx context.Context, source ArtifactSource, key string) (*
 	return groupManifest, nil
 }
 
-// PutGroupManifest stores a group manifest into an ArtifactSource.
-func PutGroupManifest(ctx context.Context, source ArtifactSource, key string, groupManifest *gardenlinux.GroupManifest) error {
+// PutGroupManifest stores a group manifest into an object store.
+func PutGroupManifest(ctx context.Context, store ObjectStore, key string, groupManifest *gardenlinux.GroupManifest) error {
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	defer func() {
@@ -231,7 +191,7 @@ func PutGroupManifest(ctx context.Context, source ArtifactSource, key string, gr
 		return fmt.Errorf("cannot encode group manifest: %w", err)
 	}
 
-	_, err = source.PutObject(ctx, key, bytes.NewReader(buf.Bytes()), "text/yaml", ObjectHash{})
+	err = store.Put(ctx, key, bytes.NewReader(buf.Bytes()), "text/yaml")
 
 	return err
 }
@@ -244,6 +204,7 @@ type PublishingTarget interface {
 	Resources() []string
 	DestinationKeys() []string
 	PublishingGroupConfigs() []PublishingGroupConfig
+	PrimarySource() ObjectSource
 
 	RequiredReplications(manifest *gardenlinux.Manifest) ([]Replication, error)
 
@@ -280,34 +241,28 @@ func (d Destination) String() string {
 	return fmt.Sprintf("%s/%s", d.Target, d.Key)
 }
 
-// Replication describes an artifact object to be copied from one artifact source to another.
+// Replication describes an object to be copied from an origin object source to a mirror object source.
 type Replication struct {
-	Origin        ArtifactSource
-	OriginID      string
-	Destination   ArtifactSource
-	DestinationID string
-	Key           string
+	Origin   ObjectSource
+	OriginID string
+	Mirror   MirrorObjectSource
+	MirrorID string
+	Key      string
 }
 
-// IsReplicated reports whether the destination already holds the artifact with the same hash, size and content type as the origin.
+// IsReplicated reports whether the mirror already holds a verified copy of the origin's object.
 func (r Replication) IsReplicated(ctx context.Context) (bool, error) {
-	destination, err := r.Destination.GetObjectProperties(ctx, r.Key)
-	if err != nil {
-		_, ok := errors.AsType[*KeyNotFoundError](err)
-		if ok {
-			return false, nil
-		}
+	return r.Mirror.HasCopy(ctx, r.Origin, r.Key)
+}
 
-		return false, fmt.Errorf("cannot get destination object properties: %w", err)
-	}
+// Replicate copies the origin's object into the mirror.
+func (r Replication) Replicate(ctx context.Context) error {
+	return r.Mirror.CopyFrom(ctx, r.Origin, r.Key)
+}
 
-	var origin ObjectProperties
-	origin, err = r.Origin.GetObjectProperties(ctx, r.Key)
-	if err != nil {
-		return false, fmt.Errorf("cannot get origin object properties: %w", err)
-	}
-
-	return origin.ContentType == destination.ContentType && origin.Size == destination.Size && origin.Hash.equal(destination.Hash), nil
+// Unreplicate deletes the copy of the origin's object from the mirror.
+func (r Replication) Unreplicate(ctx context.Context, steamroll bool) error {
+	return r.Mirror.Delete(ctx, r.Key, steamroll)
 }
 
 // PublishingOutput is an opaque representation of the result of a publishing operation.
@@ -437,8 +392,8 @@ func parseCredentials[CREDS any](rawCreds map[string]any, creds *CREDS) error {
 	return nil
 }
 
-func getObjectBytes(ctx context.Context, source ArtifactSource, key string) ([]byte, error) {
-	object, err := source.GetObject(ctx, key)
+func getObjectBytes(ctx context.Context, source ObjectSource, key string) ([]byte, error) {
+	object, err := source.Get(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -460,8 +415,8 @@ func getObjectBytes(ctx context.Context, source ArtifactSource, key string) ([]b
 	return buf.Bytes(), nil
 }
 
-func getObjectFile(ctx context.Context, source ArtifactSource, key string) (string, error) {
-	object, err := source.GetObject(ctx, key)
+func getObjectFile(ctx context.Context, source ObjectSource, key string) (string, error) {
+	object, err := source.Get(ctx, key)
 	if err != nil {
 		return "", err
 	}
@@ -512,8 +467,8 @@ func (readSeekNopCloser) Close() error {
 	return nil
 }
 
-func getSeekableObject(ctx context.Context, source ArtifactSource, key string) (io.ReadSeekCloser, error) {
-	object, err := source.GetObject(ctx, key)
+func getSeekableObject(ctx context.Context, source ObjectSource, key string) (io.ReadSeekCloser, error) {
+	object, err := source.Get(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -542,13 +497,13 @@ func getSeekableObject(ctx context.Context, source ArtifactSource, key string) (
 	}, nil
 }
 
-func objectAccess(ctx context.Context, source ArtifactSource, manifest *gardenlinux.Manifest, suffix string) (access.Spec, error) {
-	objectPath, err := manifest.PathBySuffix(suffix)
+func objectAccess(ctx context.Context, source ObjectSource, manifest *gardenlinux.Manifest, suffix string) (access.Spec, error) {
+	objectPath, err := manifest.ObjectRefBySuffix(suffix)
 	if err != nil {
 		return nil, fmt.Errorf("missing %q object: %w", suffix, err)
 	}
 
-	return source.GetObjectAccess(ctx, objectPath.S3Key)
+	return source.GetAccess(ctx, objectPath.Key)
 }
 
 func subset(original, subset []string) []string {

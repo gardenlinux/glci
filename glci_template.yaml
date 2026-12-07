@@ -12,7 +12,7 @@
 # Use that private bucket as manifest_source. GLCI reads and updates the prepared copies there.
 # Include package list manifests for flavors selected for the component descriptor.
 # Image artifacts remain upstream. GLCI does not provide a command for manifest preparation.
-# See "Prepare artifact sources" in the guide.
+# See "Prepare object sources" in the guide.
 
 # Garden Linux build variants to publish.
 flavors:
@@ -36,7 +36,7 @@ flavors:
 
 publishing:
 
-  # Credentials for artifact sources, publishing targets, and storage implementations.
+  # Credentials for object sources, publishing targets, and storage implementations.
   credentials:
     # Vault is currently the only credential provider.
     source: Vault
@@ -64,12 +64,12 @@ publishing:
     # Vault JWT auth role mapping the login to policies and a token lifetime.
     jwt_role: ""
 
-  # Artifact source ID for prepared private flavor manifests and descriptor package lists.
+  # Object source ID for prepared private flavor manifests and descriptor package lists.
   manifest_source: example_manifests
   # Optional destination for updated manifests. Empty or omitted means manifest_source.
   manifest_target: ""
 
-  # Artifact sources for manifests, build artifacts, or replicas. AWS S3 is currently the only implementation.
+  # Object sources for manifests, build artifacts, or replicas. AWS S3 is currently the only implementation.
   sources:
     # Official upstream image artifacts. Publishing targets read these directly.
     - id: gardenlinux_upstream
@@ -89,7 +89,7 @@ publishing:
       # Populate with prepared flavor manifests and any required package list manifests before the first run.
       bucket: example-manifest-bucket
 
-    # Optional artifact source for replicas in China. Enable when referenced by a publishing target.
+    # Optional object source for replicas in China. Enable when referenced by a publishing target.
     # - id: example_s3_china
     #   source: AWS
     #   config: example-aws-cn-account
@@ -101,7 +101,7 @@ publishing:
 
     # AWS registers AMIs in EC2.
     - target: AWS
-      # Artifact source ID.
+      # Object source ID.
       source: gardenlinux_upstream
       # Credential set for publishing.
       config: example-aws-account
@@ -120,7 +120,7 @@ publishing:
         # Fixed tags.
         static_tags:
           example-tag: example-value
-      # Optional artifact source for China. Replicate populates it when distinct from source.
+      # Optional object source for China. Replicate populates it when distinct from source.
       # source_china: example_s3_china
       # Optional complete credential set name for China.
       # config_china: example-aws-cn-account
@@ -159,7 +159,7 @@ publishing:
       image_offer: gardenlinux
       # SKU prefix.
       image_sku_prefix: gardenlinux
-      # Optional artifact source for China. Replicate populates it when distinct from source.
+      # Optional object source for China. Replicate populates it when distinct from source.
       # source_china: example_s3_china
       # Optional complete credential set name for Azure China.
       # config_china: example-azure-cn-account
@@ -205,7 +205,7 @@ publishing:
             - example-region-b
       # Optional image name suffix. Does not isolate resources or change credentials.
       # test: true
-      # Optional artifact source for ap-cn-* regions. Replicate populates it when distinct from source.
+      # Optional object source for ap-cn-* regions. Replicate populates it when distinct from source.
       # source_china: example_s3_china
 
     # StackIT creates images in every configured region.

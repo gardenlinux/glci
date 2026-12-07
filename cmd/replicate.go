@@ -15,7 +15,7 @@ import (
 func replicateCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "replicate",
-		Short: "Replicate Garden Linux release artifacts between artifact sources",
+		Short: "Replicate Garden Linux release artifacts between object sources",
 		Args:  cobra.NoArgs,
 		RunE:  cli.RunFunc(replicate),
 	}
@@ -37,7 +37,7 @@ func replicate(ctx context.Context, cfg *viper.Viper, _ []string) error {
 	var stop func() error
 	stop, err = g.Start(ctx, g.Publisher.SourceConfigurables()...)
 	if err != nil {
-		return fmt.Errorf("cannot start artifact sources: %w", err)
+		return fmt.Errorf("cannot start object sources: %w", err)
 	}
 	defer func() {
 		_ = stop()
