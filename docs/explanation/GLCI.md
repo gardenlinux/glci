@@ -98,6 +98,7 @@ GLCI maps configuration keys to environment variables using the `GLCI_` prefix, 
 | `publishing.credentials.jwt` | `GLCI_PUBLISHING_CREDENTIALS_JWT` | Supply the workflow's signed JWT for Vault login. |
 | `publishing.manifest_target` | `GLCI_PUBLISHING_MANIFEST_TARGET` | Select the ID of an already configured writable artifact source. |
 | `publishing.ocm.file` | `GLCI_PUBLISHING_OCM_FILE` | Choose the descriptor output path when using `File`. |
+| `publishing.ocm.cosign_key` | `GLCI_PUBLISHING_OCM_COSIGN_KEY` | Supply the key used to sign the descriptor when using `OCI`, without writing it in YAML. |
 
 **Limitation.** Environment overrides for nested settings require the corresponding key to exist in YAML, even with an empty value. Individual list entries cannot be overridden through environment variables.
 
@@ -589,8 +590,17 @@ Use `target: OCI`.
 | --- | --- | --- | --- |
 | `config` | String | Required | Credential set for repository access. |
 | `repository` | String | Required | OCI repository context recorded inside the descriptor. GLCI also publishes the descriptor beneath this repository base. |
+| `cosign_key` | String | `""`, no signing | Key reference passed to `cosign sign --key` and `cosign verify --key`, such as an `awskms://` URI. When set, GLCI signs the published descriptor. |
 
 Grant registry push access beneath `repository`. GLCI writes the descriptor at `component-descriptors/<project_repository>:<version>` beneath that base. For credential lookup, see [Credential provider reference](#credential-provider-reference).
+
+#### Descriptor signing
+
+When `cosign_key` is set, GLCI signs the descriptor after pushing and tagging it. It runs `cosign sign --tlog-upload=false` against the descriptor's digest rather than its tag, so no transparency log entry is created. It then runs `cosign verify --insecure-ignore-tlog=true` against the same digest. cosign stores the signature in the same repository, next to the descriptor. Publishing fails if signing or verification fails. Each run signs the descriptor again, so running it again signs a descriptor that was pushed but left unsigned. If the descriptor is already signed, the new signature is added alongside the existing ones, and verification still succeeds.
+
+Signing runs the `cosign` command, so cosign must be installed where GLCI runs. The official GLCI container image already includes cosign v2.4.1, the version Garden Linux uses to sign its container images, so nothing needs installing there. If you run the `glci` binary outside that image, install cosign v2 yourself. Credentials for the key itself, such as AWS credentials for an `awskms://` key, must be present in the environment where GLCI runs.
+
+Environment overrides for nested settings require the key to exist in YAML, so keep `cosign_key: ""` in the configuration and supply the real value through `GLCI_PUBLISHING_OCM_COSIGN_KEY`.
 
 ### Credential provider reference
 

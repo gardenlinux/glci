@@ -300,3 +300,6 @@ publishing:
     # target: OCI
     # config: example-ocm-account
     # repository: registry.example.com/example-ocm/gardenlinux
+    # Optional. Key reference passed to cosign to sign the pushed descriptor. Leave empty to publish unsigned.
+    # Keep the key present, even if empty, so GLCI_PUBLISHING_OCM_COSIGN_KEY can set it without writing the key here.
+    # cosign_key: awskms://kms.eu-central-1.amazonaws.com/example-key-arn
