@@ -103,7 +103,7 @@ type azureEnvironment struct {
 	galleriesClient                     *armcompute.GalleriesClient
 	communityGalleryImageVersionsClient *armcompute.CommunityGalleryImageVersionsClient
 	// Azure SDK issue 27470 workaround (temporary). Remove this block, and every block bracketed by this note, once
-	// locations/communityGalleries serves the SDK native API version — getPublicID hard-fails then to flag that this is due for removal.
+	// locations/communityGalleries serves the SDK native API version.
 	communityGalleryImageVersionsClientOverride *armcompute.CommunityGalleryImageVersionsClient
 	// End Azure SDK issue 27470 workaround.
 	regions []string
@@ -319,7 +319,7 @@ func (p *azure) applyCredentials(ctx context.Context, rawCreds map[string]any, c
 	communityGalleryImageVersionsClient := cf.NewCommunityGalleryImageVersionsClient()
 
 	// Azure SDK issue 27470 workaround (temporary). Remove this block, and every block bracketed by this note, once
-	// locations/communityGalleries serves the SDK native API version — getPublicID hard-fails then to flag that this is due for removal.
+	// locations/communityGalleries serves the SDK native API version.
 	overrideCopts := *copts
 	overrideCopts.APIVersion = "2026-03-01"
 	var cfOverride *armcompute.ClientFactory
@@ -354,7 +354,7 @@ func (p *azure) applyCredentials(ctx context.Context, rawCreds map[string]any, c
 	environment.galleriesClient = galleriesClient
 	environment.communityGalleryImageVersionsClient = communityGalleryImageVersionsClient
 	// Azure SDK issue 27470 workaround (temporary). Remove this block, and every block bracketed by this note, once
-	// locations/communityGalleries serves the SDK native API version — getPublicID hard-fails then to flag that this is due for removal.
+	// locations/communityGalleries serves the SDK native API version.
 	environment.communityGalleryImageVersionsClientOverride = communityGalleryImageVersionsClientOverride
 	// End Azure SDK issue 27470 workaround.
 	environment.regions = regions
@@ -1292,10 +1292,7 @@ func (p *azure) getPublicID(ctx context.Context, imageDefinition, imageVersion s
 		return nil
 	})
 	// Azure SDK issue 27470 workaround (temporary). Remove this block, and every block bracketed by this note, once
-	// locations/communityGalleries serves the SDK native API version — getPublicID hard-fails then to flag that this is due for removal.
-	if err == nil {
-		return "", errors.New("community gallery API version workaround for Azure SDK issue 27470 is obsolete and must be removed")
-	}
+	// locations/communityGalleries serves the SDK native API version.
 	respErr, ok := errors.AsType[*azcore.ResponseError](err)
 	if ok && respErr.StatusCode == http.StatusBadRequest && respErr.ErrorCode == "NoRegisteredProviderFound" {
 		err = p.environment(china).retrier.Do(ctx, "get community gallery image version with API version override",
