@@ -53,7 +53,7 @@ GLCI writes published image metadata back to the manifests. By default, it updat
 
 ### Prepare publishing targets
 
-GLCI supports AWS, Azure, GCP, Aliyun, OpenStack, Container, and RBSC (OCI) publishing targets. Each needs its own destination infrastructure, permissions, and configuration. Prepare the ones you intend to use according to the [publishing target reference](#publishing-target-reference).
+GLCI supports AWS, Azure, GCP, Aliyun, OpenStack, StackIT, Container, and RBSC (OCI) publishing targets. Each needs its own destination infrastructure, permissions, and configuration. Prepare the ones you intend to use according to the [publishing target reference](#publishing-target-reference).
 
 GLCI creates images within that infrastructure. It does not create your cloud accounts, enable services, or provision the required buckets and galleries.
 
@@ -233,9 +233,8 @@ GLCI retries all requests with backoff and applies timeouts appropriate to every
 
 ### Credential lifetime
 
-GLCI manages leased credentials and renews Vault login tokens, subject to Vault's maximum TTL limits. It attempts to revoke each lease when it finishes using the credential. On shutdown it also attempts to revoke its Vault token.
+GLCI manages leased credentials and renews its Vault token, subject to Vault's maximum TTL limits, provided Vault allows their renewal. It attempts to revoke each lease when it finishes using the credential. On shutdown it also attempts to revoke the Vault token it obtained by logging in. It never revokes a supplied token. If a supplied token is not renewable, make sure its remaining lifetime covers the job.
 
-**Limitation.** Tokens supplied directly or through a file are not renewed, even if Vault allows renewal. If using that authentication method, supply a token whose remaining lifetime covers the job.
 
 ## Reference
 
@@ -344,7 +343,7 @@ Cloud importers that fetch artifacts by URL must be able to reach the signed URL
 
 ### Publishing target reference
 
-AWS, Azure, GCP, Aliyun, and OpenStack publish flavors individually and support unpublishing them. Each selects flavors by the manifest's `platform` and uses the destination key `default`.
+AWS, Azure, GCP, Aliyun, OpenStack, and StackIT publish flavors individually and support unpublishing them. Each selects flavors by the manifest's `platform` and uses the destination key `default`.
 
 #### AWS
 
@@ -462,6 +461,23 @@ Prepare the projects and regions where images will be created. Each region needs
 GLCI publishes Glance images in every configured region. VMware images use public visibility, and metal images use community visibility. Unpublish deletes the images.
 
 GLCI authenticates through OpenStack application credentials.
+
+#### StackIT
+
+Use `target: StackIT`.
+
+| Key | Type | Requirement or default | Description |
+| --- | --- | --- | --- |
+| `source` | String | Required | Artifact source ID for the image artifacts. |
+| `config` | String | Required | Credential set for image operations. |
+| `regions` | List of strings | Required, at least one | Regions in which to create images. Region names must be unique. |
+| `test` | Boolean | `false` | Add `-test` to the flavor portion of image names. |
+
+Prepare a project and a service account with access to create, upload, and delete images in that project in every configured region.
+
+GLCI creates images in the project in every configured region and uploads the image artifacts to them directly. It does not share the images with other projects. Unpublish deletes the images.
+
+GLCI authenticates with a StackIT service account key. The credential set also supplies the project ID.
 
 #### Container
 
