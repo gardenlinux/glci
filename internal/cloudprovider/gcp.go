@@ -448,12 +448,13 @@ func (p *gcp) uploadBlob(ctx context.Context, source ArtifactSource, key, image 
 			writeCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 
-			w := bucket.Object(blob).Retryer(storage.WithMaxAttempts(guard.Retries+1), storage.WithBackoff(gax.Backoff{
-				Initial: guard.RetryBaseDelay,
-				Max:     guard.RetryMaxDelay,
-			})).NewWriter(writeCtx)
+			w := bucket.Object(blob).Retryer(storage.WithPolicy(storage.RetryAlways), storage.WithMaxAttempts(guard.Retries+1),
+				storage.WithBackoff(gax.Backoff{
+					Initial: guard.RetryBaseDelay,
+					Max:     guard.RetryMaxDelay,
+				})).NewWriter(writeCtx)
 			w.ChunkTransferTimeout = guard.Timeout
-			w.ChunkRetryDeadline = guard.Timeout * (guard.Retries + 1)
+			w.ChunkRetryDeadline = (guard.Timeout + guard.RetryMaxDelay) * (guard.Retries + 1)
 
 			_, inInErr = io.Copy(w, obj)
 			if inInErr != nil {
