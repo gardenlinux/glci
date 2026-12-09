@@ -4,10 +4,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 
 	"github.com/goccy/go-yaml"
 	"github.com/opencontainers/go-digest"
@@ -54,6 +58,7 @@ type ocmTarget struct {
 type ociOCMConfig struct {
 	Config     string `mapstructure:"config"`
 	Repository string `mapstructure:"repository"`
+	CosignKey  string `mapstructure:"cosign_key"`
 }
 
 func (p *ocmTarget) isConfigured() bool {
@@ -235,6 +240,102 @@ func (p *ocmTarget) PublishComponentDescriptor(ctx context.Context, version stri
 	err = repository.tag(ctx, manifestDescriptor, version)
 	if err != nil {
 		return err
+	}
+
+	if p.ocmCfg.CosignKey != "" {
+		err = p.signComponentDescriptor(ctx, d.Component.Name, manifestDescriptor.Digest.String())
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (p *ocmTarget) signComponentDescriptor(ctx context.Context, componentName, manifestDigest string) error {
+	var err error
+	var dockerConfigDir string
+
+	creds := p.world.registryCredential.credentials.Load()
+	if creds != nil {
+		dockerConfigDir, err = writeDockerConfig(p.world.registryCredential.registry, creds.Username, creds.Password)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = os.RemoveAll(dockerConfigDir)
+		}()
+	}
+
+	imageRef := p.ocmCfg.Repository + "/component-descriptors/" + componentName + "@" + manifestDigest
+
+	log.Info(ctx, "Signing component descriptor")
+	err = runCosign(ctx, dockerConfigDir, "sign", "--tlog-upload=false", "--key", p.ocmCfg.CosignKey, imageRef)
+	if err != nil {
+		return fmt.Errorf("cannot sign component descriptor: %w", err)
+	}
+
+	log.Debug(ctx, "Verifying component descriptor signature")
+	err = runCosign(ctx, dockerConfigDir, "verify", "--insecure-ignore-tlog=true", "--key", p.ocmCfg.CosignKey, imageRef)
+	if err != nil {
+		return fmt.Errorf("cannot verify component descriptor signature: %w", err)
+	}
+
+	return nil
+}
+
+func writeDockerConfig(registryHost, username, password string) (string, error) {
+	configDir, err := os.MkdirTemp("", "glci-docker-")
+	if err != nil {
+		return "", fmt.Errorf("cannot create docker config directory: %w", err)
+	}
+
+	authToken := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+
+	config := map[string]any{
+		"auths": map[string]any{
+			registryHost: map[string]string{
+				"auth": authToken,
+			},
+		},
+	}
+
+	var configBytes []byte
+	configBytes, err = json.Marshal(config)
+	if err != nil {
+		_ = os.RemoveAll(configDir)
+		return "", fmt.Errorf("invalid docker config: %w", err)
+	}
+
+	err = os.WriteFile(filepath.Join(configDir, "config.json"), configBytes, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(configDir)
+		return "", fmt.Errorf("cannot write docker config: %w", err)
+	}
+
+	return configDir, nil
+}
+
+func runCosign(ctx context.Context, dockerConfigDir string, args ...string) error {
+	var out bytes.Buffer
+	cmd := exec.CommandContext(ctx, "cosign", args...)
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if dockerConfigDir != "" {
+		cmd.Env = append(os.Environ(), "DOCKER_CONFIG="+dockerConfigDir)
+	}
+
+	err := cmd.Run()
+	if err != nil {
+		output := strings.TrimSpace(out.String())
+		if output == "" {
+			return fmt.Errorf("cannot run cosign: %w", err)
+		}
+
+		return fmt.Errorf("cannot run cosign: %w: %s", err, output)
+	}
+	if out.Len() > 0 {
+		log.Debug(ctx, "cosign output", "output", out.String())
 	}
 
 	return nil
