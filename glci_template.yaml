@@ -32,6 +32,7 @@ flavors:
     destinations:
       - RBSC/example_destination
   - flavor: openstack-gardener_prod-amd64
+  - flavor: stackit-gardener_prod-amd64
 
 publishing:
 
@@ -207,6 +208,17 @@ publishing:
       # Optional artifact source for ap-cn-* regions. Replicate populates it when distinct from source.
       # source_china: example_s3_china
 
+    # StackIT creates images in every configured region.
+    - target: StackIT
+      source: gardenlinux_upstream
+      # Credential set containing the service account key and project ID.
+      config: example-stackit-account
+      # Required. Regions in which to create images. There is no automatic region discovery.
+      regions:
+        - eu01
+      # Optional image name suffix. Does not isolate resources or change credentials.
+      # test: true
+
     # Container pushes OCI container images.
     - target: Container
       source: gardenlinux_upstream
@@ -277,6 +289,7 @@ publishing:
         destinations:
           - RBSC/example_destination
       - flavor: openstack-gardener_prod-amd64
+      - flavor: stackit-gardener_prod-amd64
     # File writes a local descriptor. Parent directory must already exist.
     target: File
     file: example-component-descriptor.yaml
