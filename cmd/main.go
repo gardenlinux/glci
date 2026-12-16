@@ -37,7 +37,6 @@ func run() int {
 			ctx = concurrency.WithInlineMode(ctx, true)
 		}
 		ctx = cli.WithVersion(ctx, version)
-		ctx = cli.WithStart(ctx, cli.StartTime())
 		return ctx, nil
 	})
 	if err != nil {

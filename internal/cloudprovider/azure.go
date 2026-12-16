@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
@@ -90,6 +92,8 @@ type azure struct {
 }
 
 type azureEnvironment struct {
+	httpClient *http.Client
+
 	tokenCredential azureTokenCredential
 	credsGen        atomic.Int64
 	retrier         guard.Retrier
@@ -186,6 +190,10 @@ func (c *azureTokenCredential) GetToken(ctx context.Context, opts policy.TokenRe
 		return azcore.AccessToken{}, errors.New("credentials not set")
 	}
 
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithDeadline(ctx, time.Now().Add(time.Duration(math.MaxInt64)))
+	defer cancel()
+
 	return credential.GetToken(ctx, opts)
 }
 
@@ -224,10 +232,10 @@ func (p *azure) applyStorageCredentials(_ context.Context, rawCreds map[string]a
 	copts := &azblob.ClientOptions{
 		Retry: policy.RetryOptions{
 			MaxRetries:    guard.Retries,
-			TryTimeout:    guard.Timeout,
 			RetryDelay:    guard.RetryBaseDelay,
 			MaxRetryDelay: guard.RetryMaxDelay,
 		},
+		Transport: environment.httpClient,
 	}
 	if china {
 		apiEndpoint = "core.chinacloudapi.cn"
@@ -273,11 +281,16 @@ func (p *azure) applyCredentials(ctx context.Context, rawCreds map[string]any, c
 		region = p.pubCfg.RegionChina
 		configuredRegions = p.pubCfg.RegionsChina
 	}
-	var cscopts *azidentity.ClientSecretCredentialOptions
+	cscopts := &azidentity.ClientSecretCredentialOptions{
+		Retry: policy.RetryOptions{
+			MaxRetries:    guard.Retries,
+			RetryDelay:    guard.RetryBaseDelay,
+			MaxRetryDelay: guard.RetryMaxDelay,
+		},
+		Transport: environment.httpClient,
+	}
 	if china {
-		cscopts = &azidentity.ClientSecretCredentialOptions{
-			Cloud: cloud.AzureChina,
-		}
+		cscopts.Cloud = cloud.AzureChina
 	}
 	var csc *azidentity.ClientSecretCredential
 	csc, err = azidentity.NewClientSecretCredential(creds.TenantID, creds.ClientID, creds.ClientSecret, cscopts)
@@ -296,10 +309,10 @@ func (p *azure) applyCredentials(ctx context.Context, rawCreds map[string]any, c
 	copts := &arm.ClientOptions{
 		Retry: policy.RetryOptions{
 			MaxRetries:    guard.Retries,
-			TryTimeout:    guard.Timeout,
 			RetryDelay:    guard.RetryBaseDelay,
 			MaxRetryDelay: guard.RetryMaxDelay,
 		},
+		Transport: environment.httpClient,
 	}
 	if china {
 		copts.Cloud = cloud.AzureChina
@@ -375,7 +388,7 @@ func (*azure) listRegions(ctx context.Context, retrier guard.Retrier, subscripti
 		"chinanorth",
 	}
 
-	log.Debug(ctx, "Listing available locations")
+	log.Debug(ctx, "Listing locations")
 	var locations []*armsubscriptions.Location
 	err := retrier.Do(ctx, "list locations", func(ctx context.Context) error {
 		pager := subscriptionsClient.NewListLocationsPager(subscriptionID, nil)
@@ -632,7 +645,6 @@ func (p *azure) publish(ctx context.Context, flavor string, source ObjectSource,
 	}
 
 	imageDefinition := p.sku(p.pubCfg.ImagePrefix, flavor, false)
-	var imageDefinitionBIOS string
 
 	bctx := ctx
 	if bios {
@@ -643,46 +655,10 @@ func (p *azure) publish(ctx context.Context, flavor string, source ObjectSource,
 	ctx = resilience.BeginOperation(ctx, "publish/"+taskImage, &azureOperationState{
 		China: china,
 	})
-	createBlobAndImage := concurrency.NewActivity(ctx)
 
-	if bios {
-		createBlobAndImage.Go(func(_ context.Context) error {
-			imageDefinitionBIOS = p.sku(p.pubCfg.ImagePrefix, flavor, true)
-
-			inErr := p.createImageDefinition(bctx, imageDefinitionBIOS, flavor, arch, true, false, china)
-			if inErr != nil {
-				return resilience.FailOperation(bctx,
-					fmt.Errorf("cannot create image definition %s for image %s: %w", imageDefinitionBIOS, image, inErr))
-			}
-
-			return nil
-		})
-	}
-
-	createBlobAndImage.Go(func(ctx context.Context) error {
-		inErr := p.createImageDefinition(ctx, imageDefinition, flavor, arch, false, secureBoot, china)
-		if inErr != nil {
-			return resilience.FailOperation(ctx,
-				fmt.Errorf("cannot create image definition %s for image %s: %w", imageDefinition, image, inErr))
-		}
-
-		return nil
-	})
-
-	var blob, blobURL string
-	createBlobAndImage.Go(func(ctx context.Context) error {
-		var inErr error
-		blob, blobURL, inErr = p.importBlob(ctx, source, key, image, china)
-		if inErr != nil {
-			return resilience.FailOperation(ctx, fmt.Errorf("cannot upload blob for image %s: %w", image, inErr))
-		}
-
-		return nil
-	})
-
-	err := createBlobAndImage.Wait()
+	blob, blobURL, err := p.importBlob(ctx, source, key, image, china)
 	if err != nil {
-		return nil, resilience.FailOperation(ctx, err)
+		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot upload blob for image %s: %w", image, err))
 	}
 
 	outputImages := make([]azurePublishedImage, 0, 2)
@@ -692,13 +668,22 @@ func (p *azure) publish(ctx context.Context, flavor string, source ObjectSource,
 
 	if bios {
 		blobUsed.Add(1)
-		createImageVersion.Go(func(_ context.Context) (concurrency.ResultSyncFunc, error) {
-			imageID, inErr := func() (string, error) {
+		createImageVersion.Go(func(context.Context) (concurrency.ResultSyncFunc, error) {
+			imageName, imageID, inErr := func() (string, string, error) {
 				defer blobUsed.Done()
+
 				return p.createImage(bctx, blobURL, image, true, china)
 			}()
 			if inErr != nil {
 				return nil, resilience.FailOperation(bctx, fmt.Errorf("cannot create image %s: %w", image, inErr))
+			}
+
+			imageDefinitionBIOS := p.sku(p.pubCfg.ImagePrefix, flavor, true)
+
+			inErr = p.createImageDefinition(bctx, imageDefinitionBIOS, flavor, arch, true, false, china)
+			if inErr != nil {
+				return nil, resilience.FailOperation(bctx,
+					fmt.Errorf("cannot create image definition %s for image %s: %w", imageDefinitionBIOS, image, inErr))
 			}
 
 			inErr = p.createImageVersion(bctx, imageDefinitionBIOS, imageVersion, imageID, false, "", "", "", china)
@@ -708,10 +693,33 @@ func (p *azure) publish(ctx context.Context, flavor string, source ObjectSource,
 			}
 
 			var publicID string
-			publicID, inErr = p.getPublicID(bctx, imageDefinitionBIOS, imageVersion, china)
+			deleteImageAndGetPublicID := concurrency.NewActivity(bctx)
+
+			deleteImageAndGetPublicID.Go(func(ctx context.Context) error {
+				ctx = log.WithValues(ctx, "imageName", imageName)
+
+				inInErr := p.deleteImage(ctx, imageName, china)
+				if inInErr != nil {
+					return resilience.FailOperation(ctx, fmt.Errorf("cannot delete image %s: %w", imageName, inInErr))
+				}
+
+				return nil
+			})
+
+			deleteImageAndGetPublicID.Go(func(ctx context.Context) error {
+				var inInErr error
+				publicID, inInErr = p.getPublicID(ctx, imageDefinitionBIOS, imageVersion, china)
+				if inInErr != nil {
+					return resilience.FailOperation(ctx, fmt.Errorf("cannot get public ID of %s for image %s: %w", imageVersion, image,
+						inInErr))
+				}
+
+				return nil
+			})
+
+			inErr = deleteImageAndGetPublicID.Wait()
 			if inErr != nil {
-				return nil, resilience.FailOperation(bctx,
-					fmt.Errorf("cannot get public ID of %s for image %s: %w", imageVersion, image, inErr))
+				return nil, inErr
 			}
 			resilience.CompleteOperation(bctx)
 
@@ -728,12 +736,19 @@ func (p *azure) publish(ctx context.Context, flavor string, source ObjectSource,
 	}
 
 	createImageVersion.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
-		imageID, inErr := func() (string, error) {
+		imageName, imageID, inErr := func() (string, string, error) {
 			defer blobUsed.Done()
+
 			return p.createImage(ctx, blobURL, image, false, china)
 		}()
 		if inErr != nil {
 			return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot create image %s: %w", image, inErr))
+		}
+
+		inErr = p.createImageDefinition(ctx, imageDefinition, flavor, arch, false, secureBoot, china)
+		if inErr != nil {
+			return nil, resilience.FailOperation(ctx,
+				fmt.Errorf("cannot create image definition %s for image %s: %w", imageDefinition, image, inErr))
 		}
 
 		inErr = p.createImageVersion(ctx, imageDefinition, imageVersion, imageID, secureBoot, pk, kek, db, china)
@@ -743,9 +758,33 @@ func (p *azure) publish(ctx context.Context, flavor string, source ObjectSource,
 		}
 
 		var publicID string
-		publicID, inErr = p.getPublicID(ctx, imageDefinition, imageVersion, china)
+		deleteImageAndGetPublicID := concurrency.NewActivity(ctx)
+
+		deleteImageAndGetPublicID.Go(func(ctx context.Context) error {
+			ctx = log.WithValues(ctx, "imageName", imageName)
+
+			inInErr := p.deleteImage(ctx, imageName, china)
+			if inInErr != nil {
+				return resilience.FailOperation(ctx, fmt.Errorf("cannot delete image %s: %w", imageName, inInErr))
+			}
+
+			return nil
+		})
+
+		deleteImageAndGetPublicID.Go(func(ctx context.Context) error {
+			var inInErr error
+			publicID, inInErr = p.getPublicID(ctx, imageDefinition, imageVersion, china)
+			if inInErr != nil {
+				return resilience.FailOperation(ctx, fmt.Errorf("cannot get public ID of %s for image %s: %w", imageVersion, image,
+					inInErr))
+			}
+
+			return nil
+		})
+
+		inErr = deleteImageAndGetPublicID.Wait()
 		if inErr != nil {
-			return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot get public ID of %s for image %s: %w", imageVersion, image, inErr))
+			return nil, inErr
 		}
 
 		return func() error {
@@ -762,7 +801,7 @@ func (p *azure) publish(ctx context.Context, flavor string, source ObjectSource,
 	createImageVersion.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
 		blobUsed.Wait()
 
-		inErr := p.deleteBlob(ctx, blob, false, china)
+		inErr := p.deleteBlob(ctx, blob, china)
 		if inErr != nil {
 			return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot delete blob %s for image %s: %w", blob, image, inErr))
 		}
@@ -772,7 +811,7 @@ func (p *azure) publish(ctx context.Context, flavor string, source ObjectSource,
 
 	err = createImageVersion.Wait()
 	if err != nil {
-		return nil, resilience.FailOperation(ctx, err)
+		return nil, err
 	}
 	resilience.CompleteOperation(ctx)
 	log.Info(ctx, "Image ready")
@@ -793,6 +832,7 @@ func (*azure) prepareSecureBoot(ctx context.Context, source ObjectSource, manife
 			if inErr != nil {
 				return fmt.Errorf("missing secureboot PK: %w", inErr)
 			}
+			ctx = log.WithValues(ctx, "key", pkFile.Key)
 
 			var rawPK []byte
 			rawPK, inErr = getObjectBytes(ctx, source, pkFile.Key)
@@ -809,6 +849,7 @@ func (*azure) prepareSecureBoot(ctx context.Context, source ObjectSource, manife
 			if inErr != nil {
 				return fmt.Errorf("missing KEK: %w", inErr)
 			}
+			ctx = log.WithValues(ctx, "key", kekFile.Key)
 
 			var rawKEK []byte
 			rawKEK, inErr = getObjectBytes(ctx, source, kekFile.Key)
@@ -825,6 +866,7 @@ func (*azure) prepareSecureBoot(ctx context.Context, source ObjectSource, manife
 			if inErr != nil {
 				return fmt.Errorf("missing DB: %w", inErr)
 			}
+			ctx = log.WithValues(ctx, "key", dbFile.Key)
 
 			var rawDB []byte
 			rawDB, inErr = getObjectBytes(ctx, source, dbFile.Key)
@@ -876,22 +918,24 @@ func (p *azure) createImageDefinition(ctx context.Context, imageDefinition, flav
 	}
 
 	log.Debug(ctx, "Getting image definition")
-	exists := true
+	var exists bool
 	err := p.environment(china).retrier.Do(ctx, "get image definition", func(ctx context.Context) error {
 		_, inErr := p.environment(china).galleryImagesClient.Get(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery, imageDefinition, nil)
 		if inErr != nil {
+			respErr, ok := errors.AsType[*azcore.ResponseError](inErr)
+			if ok && respErr.StatusCode == http.StatusNotFound {
+				return nil
+			}
+
 			return fmt.Errorf("cannot get image definition %s: %w", imageDefinition, inErr)
 		}
+
+		exists = true
 
 		return nil
 	})
 	if err != nil {
-		respErr, ok := errors.AsType[*azcore.ResponseError](err)
-		if !ok || respErr.StatusCode != http.StatusNotFound {
-			return err
-		}
-
-		exists = false
+		return err
 	}
 	if exists {
 		return nil
@@ -947,6 +991,7 @@ func (p *azure) createImageDefinition(ctx context.Context, imageDefinition, flav
 		return nil
 	}
 
+	log.Debug(ctx, "Polling until done")
 	err = p.environment(china).retrier.Do(ctx, "await image definition", func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImagesClient.BeginCreateOrUpdate(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, armcompute.GalleryImage{}, &armcompute.GalleryImagesClientBeginCreateOrUpdateOptions{
@@ -974,11 +1019,13 @@ func (p *azure) createImageDefinition(ctx context.Context, imageDefinition, flav
 
 func (p *azure) importBlob(ctx context.Context, source ObjectSource, key, image string, china bool) (string, string, error) {
 	blob := image + ".vhd"
+	ctx = log.WithValues(ctx, "key", key)
+
 	properties, err := source.GetProperties(ctx, key)
 	if err != nil {
 		return "", "", fmt.Errorf("cannot get object properties: %w", err)
 	}
-	ctx = log.WithValues(ctx, "key", key, "container", p.pubCfg.StorageContainer, "blob", blob, "size", properties.Size)
+	ctx = log.WithValues(ctx, "container", p.pubCfg.StorageContainer, "blob", blob, "size", properties.Size)
 
 	log.Info(ctx, "Uploading blob")
 	var url string
@@ -987,6 +1034,11 @@ func (p *azure) importBlob(ctx context.Context, source ObjectSource, key, image 
 		return "", "", fmt.Errorf("cannot get image URL for %s: %w", key, err)
 	}
 
+	resilience.UpdateOperation(ctx, func(s *azureOperationState) *azureOperationState {
+		s.Blob = blob
+		return s
+	})
+	log.Debug(ctx, "Creating blob")
 	err = p.environment(china).storageRetrier.Do(ctx, "create blob", func(ctx context.Context) error {
 		_, inErr := p.environment(china).storageClient.ServiceClient().NewContainerClient(p.pubCfg.StorageContainer).
 			NewPageBlobClient(blob).Create(ctx, properties.Size, nil)
@@ -999,10 +1051,6 @@ func (p *azure) importBlob(ctx context.Context, source ObjectSource, key, image 
 	if err != nil {
 		return "", "", err
 	}
-	resilience.UpdateOperation(ctx, func(s *azureOperationState) *azureOperationState {
-		s.Blob = blob
-		return s
-	})
 	var offset int64
 	for offset < properties.Size {
 		block := min(properties.Size-offset, 4*1024*1024)
@@ -1026,7 +1074,7 @@ func (p *azure) importBlob(ctx context.Context, source ObjectSource, key, image 
 		p.environment(china).storageClient.ServiceClient().NewContainerClient(p.pubCfg.StorageContainer).NewPageBlobClient(blob).URL(), nil
 }
 
-func (p *azure) createImage(ctx context.Context, blobURL, image string, bios, china bool) (string, error) {
+func (p *azure) createImage(ctx context.Context, blobURL, image string, bios, china bool) (string, string, error) {
 	imageName := image
 	gen := armcompute.HyperVGenerationTypesV2
 	if bios {
@@ -1080,7 +1128,7 @@ func (p *azure) createImage(ctx context.Context, blobURL, image string, bios, ch
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	resilience.UpdateOperation(ctx, func(s *azureOperationState) *azureOperationState {
 		s.Image = imageName
@@ -1088,6 +1136,7 @@ func (p *azure) createImage(ctx context.Context, blobURL, image string, bios, ch
 	})
 
 	if resumeToken != "" {
+		log.Debug(ctx, "Polling until done")
 		err = p.environment(china).retrier.Do(ctx, "await image", func(ctx context.Context) error {
 			poller, inErr := p.environment(china).imagesClient.BeginCreateOrUpdate(ctx, p.pubCfg.ResourceGroup, imageName,
 				armcompute.Image{}, &armcompute.ImagesClientBeginCreateOrUpdateOptions{
@@ -1107,15 +1156,15 @@ func (p *azure) createImage(ctx context.Context, blobURL, image string, bios, ch
 			return nil
 		})
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 
 	if r.ID == nil {
-		return "", fmt.Errorf("cannot create or update image %s: missing ID", imageName)
+		return "", "", fmt.Errorf("cannot create or update image %s: missing ID", imageName)
 	}
 
-	return *r.ID, nil
+	return imageName, *r.ID, nil
 }
 
 func (p *azure) createImageVersion(ctx context.Context, imageDefinition, imageVersion, imageID string, secureBoot bool, _, kek, db string,
@@ -1230,6 +1279,7 @@ func (p *azure) createImageVersion(ctx context.Context, imageDefinition, imageVe
 		return nil
 	}
 
+	log.Debug(ctx, "Polling until done")
 	err = p.environment(china).retrier.Do(ctx, "await image version", func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImageVersionsClient.BeginCreateOrUpdate(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, imageVersion, armcompute.GalleryImageVersion{},
@@ -1283,7 +1333,7 @@ func (p *azure) getPublicID(ctx context.Context, imageDefinition, imageVersion s
 	}
 	publicName := *gr.Properties.SharingProfile.CommunityGalleryInfo.PublicNames[0]
 
-	log.Debug(ctx, "Getting image version")
+	log.Debug(ctx, "Getting community gallery image version")
 	var givr armcompute.CommunityGalleryImageVersionsClientGetResponse
 	err = p.environment(china).retrier.Do(ctx, "get community gallery image version", func(ctx context.Context) error {
 		var inErr error
@@ -1299,6 +1349,7 @@ func (p *azure) getPublicID(ctx context.Context, imageDefinition, imageVersion s
 	// locations/communityGalleries serves the SDK native API version.
 	respErr, ok := errors.AsType[*azcore.ResponseError](err)
 	if ok && respErr.StatusCode == http.StatusBadRequest && respErr.ErrorCode == "NoRegisteredProviderFound" {
+		log.Debug(ctx, "Getting community gallery image version with API version override")
 		err = p.environment(china).retrier.Do(ctx, "get community gallery image version with API version override",
 			func(ctx context.Context) error {
 				var inErr error
@@ -1322,7 +1373,7 @@ func (p *azure) getPublicID(ctx context.Context, imageDefinition, imageVersion s
 	return *givr.Identifier.UniqueID, nil
 }
 
-func (p *azure) deleteBlob(ctx context.Context, blob string, steamroll, china bool) error {
+func (p *azure) deleteBlob(ctx context.Context, blob string, china bool) error {
 	ctx = log.WithValues(ctx, "container", p.pubCfg.StorageContainer, "blob", blob)
 
 	log.Info(ctx, "Deleting blob")
@@ -1332,17 +1383,17 @@ func (p *azure) deleteBlob(ctx context.Context, blob string, steamroll, china bo
 			DeleteSnapshots: new(azblob.DeleteSnapshotsOptionTypeInclude),
 		})
 		if inErr != nil {
+			respErr, ok := errors.AsType[*azcore.ResponseError](inErr)
+			if ok && respErr.StatusCode == http.StatusNotFound {
+				return nil
+			}
+
 			return fmt.Errorf("cannot delete blob: %w", inErr)
 		}
 
 		return nil
 	})
 	if err != nil {
-		respErr, ok := errors.AsType[*azcore.ResponseError](err)
-		if steamroll && ok && respErr.StatusCode == http.StatusNotFound {
-			log.Debug(ctx, "Blob not found but the steamroller keeps going")
-			return nil
-		}
 		return err
 	}
 	resilience.UpdateOperation(ctx, func(s *azureOperationState) *azureOperationState {
@@ -1413,25 +1464,23 @@ func (p *azure) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest, k
 
 			china := img.Cloud == "china"
 
-			imageDefinition, image, imageVersion, inErr := p.getMetadata(ctx, img.ID, china)
+			imageDefinition, imageVersion, exists, inErr := p.getMetadata(ctx, img.ID, china)
 			if inErr != nil {
-				respErr, ok := errors.AsType[*azcore.ResponseError](inErr)
-				if steamroll && ok && respErr.StatusCode == http.StatusNotFound {
-					log.Debug(ctx, "Image not found but the steamroller keeps going")
-					return nil
-				}
 				return fmt.Errorf("cannot get metadata: %w", inErr)
 			}
-			ctx = log.WithValues(ctx, "imageDefinition", imageDefinition, "imageVersion", imageVersion, "image", image)
+			if !exists {
+				if steamroll {
+					log.Debug(ctx, "Image version not found but the steamroller keeps going")
+					return nil
+				}
 
-			inErr = p.deleteImageVersion(ctx, imageDefinition, imageVersion, steamroll, china)
+				return errors.New("missing image version")
+			}
+			ctx = log.WithValues(ctx, "imageDefinition", imageDefinition, "imageVersion", imageVersion)
+
+			inErr = p.deleteImageVersion(ctx, imageDefinition, imageVersion, china)
 			if inErr != nil {
 				return fmt.Errorf("cannot delete image version %s for image definition %s: %w", imageVersion, imageDefinition, inErr)
-			}
-
-			inErr = p.deleteImage(ctx, image, steamroll, china)
-			if inErr != nil {
-				return fmt.Errorf("cannot delete image %s: %w", image, inErr)
 			}
 
 			inErr = p.deleteEmptyImageDefinition(ctx, imageDefinition, china)
@@ -1445,10 +1494,10 @@ func (p *azure) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest, k
 	return deleteImages.Wait()
 }
 
-func (p *azure) getMetadata(ctx context.Context, imageID string, china bool) (string, string, string, error) {
+func (p *azure) getMetadata(ctx context.Context, imageID string, china bool) (string, string, bool, error) {
 	parts := strings.Split(imageID, "/")
 	if len(parts) != 7 {
-		return "", "", "", fmt.Errorf("invalid image ID %s", imageID)
+		return "", "", false, fmt.Errorf("invalid image ID %s", imageID)
 	}
 	imageGallery := parts[2]
 	imageDefinition := parts[4]
@@ -1466,15 +1515,15 @@ func (p *azure) getMetadata(ctx context.Context, imageID string, china bool) (st
 		return nil
 	})
 	if err != nil {
-		return "", "", "", err
+		return "", "", false, err
 	}
 	if gr.Properties == nil || gr.Properties.SharingProfile == nil || gr.Properties.SharingProfile.CommunityGalleryInfo == nil {
-		return "", "", "", fmt.Errorf("cannot get gallery %s: missing public names", p.pubCfg.Gallery)
+		return "", "", false, fmt.Errorf("cannot get gallery %s: missing public names", p.pubCfg.Gallery)
 	}
 	found := false
 	for _, name := range gr.Properties.SharingProfile.CommunityGalleryInfo.PublicNames {
 		if name == nil {
-			return "", "", "", fmt.Errorf("cannot get gallery %s: missing public name", p.pubCfg.Gallery)
+			return "", "", false, fmt.Errorf("cannot get gallery %s: missing public name", p.pubCfg.Gallery)
 		}
 		if *name == imageGallery {
 			found = true
@@ -1482,38 +1531,35 @@ func (p *azure) getMetadata(ctx context.Context, imageID string, china bool) (st
 		}
 	}
 	if !found {
-		return "", "", "", fmt.Errorf("cannot get gallery %s: no public name matches gallery %s", p.pubCfg.Gallery, imageGallery)
+		return "", "", false, fmt.Errorf("cannot get gallery %s: no public name matches gallery %s", p.pubCfg.Gallery, imageGallery)
 	}
 
 	log.Debug(ctx, "Getting gallery image version")
-	var givr armcompute.GalleryImageVersionsClientGetResponse
+	var exists bool
 	err = p.environment(china).retrier.Do(ctx, "get gallery image version", func(ctx context.Context) error {
-		var inErr error
-		givr, inErr = p.environment(china).galleryImageVersionsClient.Get(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery, imageDefinition,
+		_, inErr := p.environment(china).galleryImageVersionsClient.Get(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery, imageDefinition,
 			imageVersion, nil)
 		if inErr != nil {
+			respErr, ok := errors.AsType[*azcore.ResponseError](inErr)
+			if ok && respErr.StatusCode == http.StatusNotFound {
+				return nil
+			}
+
 			return fmt.Errorf("cannot get gallery image version: %w", inErr)
 		}
+
+		exists = true
 
 		return nil
 	})
 	if err != nil {
-		return "", "", "", err
+		return "", "", false, err
 	}
-	if givr.Properties == nil || givr.Properties.StorageProfile == nil || givr.Properties.StorageProfile.Source == nil ||
-		givr.Properties.StorageProfile.Source.ID == nil {
-		return "", "", "", errors.New("cannot get gallery image version: missing source ID")
-	}
-	parts = strings.Split(*givr.Properties.StorageProfile.Source.ID, "/")
-	if len(parts) != 9 {
-		return "", "", "", fmt.Errorf("cannot get gallery image version: invalid source %s", *givr.Properties.StorageProfile.Source.ID)
-	}
-	image := parts[8]
 
-	return imageDefinition, image, imageVersion, nil
+	return imageDefinition, imageVersion, exists, nil
 }
 
-func (p *azure) deleteImageVersion(ctx context.Context, imageDefinition, imageVersion string, _, china bool) error {
+func (p *azure) deleteImageVersion(ctx context.Context, imageDefinition, imageVersion string, china bool) error {
 	log.Info(ctx, "Deleting image version")
 	var resumeToken string
 	err := p.environment(china).retrier.Do(ctx, "delete image version", func(ctx context.Context) error {
@@ -1547,6 +1593,7 @@ func (p *azure) deleteImageVersion(ctx context.Context, imageDefinition, imageVe
 		return nil
 	}
 
+	log.Debug(ctx, "Polling until done")
 	err = p.environment(china).retrier.Do(ctx, "await image version deletion", func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImageVersionsClient.BeginDelete(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, imageVersion, &armcompute.GalleryImageVersionsClientBeginDeleteOptions{
@@ -1572,7 +1619,7 @@ func (p *azure) deleteImageVersion(ctx context.Context, imageDefinition, imageVe
 	return nil
 }
 
-func (p *azure) deleteImage(ctx context.Context, image string, _, china bool) error {
+func (p *azure) deleteImage(ctx context.Context, image string, china bool) error {
 	log.Info(ctx, "Deleting image")
 	var resumeToken string
 	err := p.environment(china).retrier.Do(ctx, "delete image", func(ctx context.Context) error {
@@ -1601,37 +1648,40 @@ func (p *azure) deleteImage(ctx context.Context, image string, _, china bool) er
 		return err
 	}
 
-	if resumeToken == "" {
-		return nil
-	}
+	if resumeToken != "" {
+		log.Debug(ctx, "Polling until done")
+		err = p.environment(china).retrier.Do(ctx, "await image deletion", func(ctx context.Context) error {
+			poller, inErr := p.environment(china).imagesClient.BeginDelete(ctx, p.pubCfg.ResourceGroup, image,
+				&armcompute.ImagesClientBeginDeleteOptions{
+					ResumeToken: resumeToken,
+				})
+			if inErr != nil {
+				return fmt.Errorf("cannot delete image: %w", inErr)
+			}
 
-	err = p.environment(china).retrier.Do(ctx, "await image deletion", func(ctx context.Context) error {
-		poller, inErr := p.environment(china).imagesClient.BeginDelete(ctx, p.pubCfg.ResourceGroup, image,
-			&armcompute.ImagesClientBeginDeleteOptions{
-				ResumeToken: resumeToken,
+			_, inErr = poller.PollUntilDone(ctx, &runtime.PollUntilDoneOptions{
+				Frequency: statusPollInterval,
 			})
-		if inErr != nil {
-			return fmt.Errorf("cannot delete image: %w", inErr)
-		}
+			if inErr != nil {
+				return fmt.Errorf("cannot delete image: %w", inErr)
+			}
 
-		_, inErr = poller.PollUntilDone(ctx, &runtime.PollUntilDoneOptions{
-			Frequency: statusPollInterval,
+			return nil
 		})
-		if inErr != nil {
-			return fmt.Errorf("cannot delete image: %w", inErr)
+		if err != nil {
+			return err
 		}
-
-		return nil
-	})
-	if err != nil {
-		return err
 	}
+	resilience.UpdateOperation(ctx, func(s *azureOperationState) *azureOperationState {
+		s.Image = ""
+		return s
+	})
 
 	return nil
 }
 
 func (p *azure) deleteEmptyImageDefinition(ctx context.Context, imageDefinition string, china bool) error {
-	log.Debug(ctx, "Listing image versions")
+	log.Debug(ctx, "Listing gallery image versions")
 	var page armcompute.GalleryImageVersionsClientListByGalleryImageResponse
 	err := p.environment(china).retrier.Do(ctx, "list gallery image versions", func(ctx context.Context) error {
 		pager := p.environment(china).galleryImageVersionsClient.NewListByGalleryImagePager(p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
@@ -1685,6 +1735,7 @@ func (p *azure) deleteEmptyImageDefinition(ctx context.Context, imageDefinition 
 		return nil
 	}
 
+	log.Debug(ctx, "Polling until done")
 	err = p.environment(china).retrier.Do(ctx, "await image definition deletion", func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImagesClient.BeginDelete(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, &armcompute.GalleryImagesClientBeginDeleteOptions{
@@ -1732,9 +1783,7 @@ func (p *azure) Rollback(ctx context.Context, operations map[string]resilience.O
 
 		if state.Blob != "" {
 			rollbackTasks.Go(func(ctx context.Context) error {
-				ctx = log.WithValues(ctx, "blob", state.Blob)
-
-				inErr := p.deleteBlob(ctx, state.Blob, true, state.China)
+				inErr := p.deleteBlob(ctx, state.Blob, state.China)
 				if inErr != nil {
 					return fmt.Errorf("cannot delete blob %s: %w", state.Blob, inErr)
 				}
@@ -1745,9 +1794,9 @@ func (p *azure) Rollback(ctx context.Context, operations map[string]resilience.O
 
 		if state.Image != "" {
 			rollbackTasks.Go(func(ctx context.Context) error {
-				ctx = log.WithValues(ctx, "image", state.Image)
+				ctx = log.WithValues(ctx, "imageName", state.Image)
 
-				inErr := p.deleteImage(ctx, state.Image, true, state.China)
+				inErr := p.deleteImage(ctx, state.Image, state.China)
 				if inErr != nil {
 					return fmt.Errorf("cannot delete image %s: %w", state.Image, inErr)
 				}
@@ -1760,10 +1809,10 @@ func (p *azure) Rollback(ctx context.Context, operations map[string]resilience.O
 			rollbackTasks.Go(func(ctx context.Context) error {
 				ctx = log.WithValues(ctx, "imageDefinition", state.Version.Definition, "imageVersion", state.Version.Version)
 
-				inErr := p.deleteImageVersion(ctx, state.Version.Definition, state.Version.Version, true, state.China)
+				inErr := p.deleteImageVersion(ctx, state.Version.Definition, state.Version.Version, state.China)
 				if inErr != nil {
-					return fmt.Errorf("cannot delete image version %s for image definition %s: %w", state.Version, state.Version.Definition,
-						inErr)
+					return fmt.Errorf("cannot delete image version %s for image definition %s: %w", state.Version.Version,
+						state.Version.Definition, inErr)
 				}
 
 				return nil
@@ -1871,7 +1920,20 @@ func (*azure) Configurables() []module.Configurable {
 }
 
 func (p *azure) Start(ctx context.Context) error {
-	err := p.credsSource.AcquireCreds(ctx, credsprovider.CredsID{
+	var err error
+	p.world.httpClient, err = newAzureHTTPClient()
+	if err != nil {
+		return fmt.Errorf("cannot create HTTP client: %w", err)
+	}
+
+	if p.enableChina {
+		p.china.httpClient, err = newAzureHTTPClient()
+		if err != nil {
+			return fmt.Errorf("cannot create HTTP client: %w", err)
+		}
+	}
+
+	err = p.credsSource.AcquireCreds(ctx, credsprovider.CredsID{
 		Type:   p.Type() + "_storage",
 		Config: p.pubCfg.Config,
 		Role:   "target",
@@ -1920,6 +1982,22 @@ func (p *azure) Start(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func newAzureHTTPClient() (*http.Client, error) {
+	t, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, errors.New("unexpected default transport type")
+	}
+
+	t = t.Clone()
+	t.DialContext = guard.TimeoutDialContext
+	t.TLSHandshakeTimeout = guard.Timeout
+	t.ResponseHeaderTimeout = guard.Timeout
+
+	return &http.Client{
+		Transport: t,
+	}, nil
 }
 
 func (p *azure) Stop(ctx context.Context) error {

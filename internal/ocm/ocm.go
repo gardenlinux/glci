@@ -267,6 +267,7 @@ func getPackages(ctx context.Context, source cloudprovider.ObjectSource, manifes
 	if err != nil {
 		return nil, fmt.Errorf("missing packagae manifest: %w", err)
 	}
+	ctx = log.WithValues(ctx, "key", manifestPath.Key)
 
 	var packageManifest io.ReadCloser
 	packageManifest, err = source.Get(ctx, manifestPath.Key)

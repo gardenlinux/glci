@@ -2,6 +2,7 @@ package cloudprovider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,7 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/stackitcloud/stackit-sdk-go/core/auth"
+	"github.com/google/uuid"
+	"github.com/stackitcloud/stackit-sdk-go/core/clients"
 	"github.com/stackitcloud/stackit-sdk-go/core/config"
 	"github.com/stackitcloud/stackit-sdk-go/core/oapierror"
 	iaas "github.com/stackitcloud/stackit-sdk-go/services/iaas/v2api"
@@ -78,8 +80,9 @@ type stackitPublishingConfig struct {
 }
 
 type stackitEnvironment struct {
+	transport http.RoundTripper
+
 	roundTripper stackitRoundTripper
-	credsGen     atomic.Int64
 
 	retrier       guard.Retrier
 	uploadRetrier guard.Retrier
@@ -96,8 +99,9 @@ func (p *stackit) isConfigured() bool {
 }
 
 type stackitOperationState struct {
-	Region string `json:"region,omitzero"`
-	ID     string `json:"id,omitzero"`
+	Region       string `json:"region,omitzero"`
+	PublishToken string `json:"publish_token,omitzero"`
+	ID           string `json:"id,omitzero"`
 }
 
 type stackitPublishingOutput struct {
@@ -159,19 +163,25 @@ func (p *stackit) applyCredentials(_ context.Context, rawCreds map[string]any) e
 		return errors.New("invalid credentials: missing service account key")
 	}
 
-	environment := p.environment()
-
-	var transport http.RoundTripper
-	transport, err = guard.NewRetryTransport()
+	var serviceAccountKey clients.ServiceAccountKeyResponse
+	err = json.Unmarshal([]byte(creds.ServiceAccountKey), &serviceAccountKey)
 	if err != nil {
-		return err
+		return fmt.Errorf("cannot parse service account key: %w", err)
+	}
+	if serviceAccountKey.Credentials == nil || serviceAccountKey.Credentials.PrivateKey == nil ||
+		*serviceAccountKey.Credentials.PrivateKey == "" {
+		return errors.New("invalid credentials: missing private key")
 	}
 
-	var authTransport http.RoundTripper
-	authTransport, err = auth.KeyAuth(&config.Configuration{
-		ServiceAccountKey: creds.ServiceAccountKey,
-		HTTPClient: &http.Client{
-			Transport: transport,
+	environment := p.environment()
+
+	authTransport := &clients.KeyFlow{}
+	err = authTransport.Init(&clients.KeyFlowConfig{
+		ServiceAccountKey: &serviceAccountKey,
+		PrivateKey:        *serviceAccountKey.Credentials.PrivateKey,
+		HTTPTransport:     environment.transport,
+		AuthHTTPClient: &http.Client{
+			Transport: environment.transport,
 		},
 	})
 	if err != nil {
@@ -182,14 +192,13 @@ func (p *stackit) applyCredentials(_ context.Context, rawCreds map[string]any) e
 		projectID: creds.ProjectID,
 		transport: authTransport,
 	})
-	environment.credsGen.Add(1)
 
 	if environment.uploadClient != nil && environment.client != nil {
 		return nil
 	}
 
 	uploadClient := &http.Client{
-		Transport: transport,
+		Transport: environment.transport,
 	}
 
 	var client *iaas.APIClient
@@ -295,19 +304,22 @@ func (p *stackit) Publish(ctx context.Context, flavor string, manifest *gardenli
 	ctx = log.WithValues(ctx, "image", image, "architecture", arch, "source", p.pubCfg.Source, "project",
 		p.environment().roundTripper.projectID())
 
-	outImages := make(map[string]string, len(p.pubCfg.Regions))
+	outputImages := make([]stackitPublishedImage, 0, len(p.pubCfg.Regions))
 	publishImages := concurrency.NewActivitySync(ctx)
 	for _, region := range p.pubCfg.Regions {
 		publishImages.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
 			ctx = log.WithValues(ctx, "region", region)
 
+			publishToken := uuid.NewString()
 			ctx = resilience.BeginOperation(ctx, "publish/"+image+"/"+region, &stackitOperationState{
-				Region: region,
+				Region:       region,
+				PublishToken: publishToken,
 			})
-			imageID, uploadURL, inErr := p.createImage(ctx, region, image, arch, manifest.RequireUEFI, manifest.SecureBoot)
+			imageID, uploadURL, inErr := p.createImage(ctx, region, publishToken, image, arch, manifest.RequireUEFI, manifest.SecureBoot)
 			if inErr != nil {
 				return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot create image for region %s: %w", region, inErr))
 			}
+			ctx = log.WithValues(ctx, "imageID", imageID)
 
 			inErr = p.putImageData(ctx, uploadURL, p.source, imagePath.Key)
 			if inErr != nil {
@@ -322,7 +334,11 @@ func (p *stackit) Publish(ctx context.Context, flavor string, manifest *gardenli
 			resilience.CompleteOperation(ctx)
 
 			return func() error {
-				outImages[region] = imageID
+				outputImages = append(outputImages, stackitPublishedImage{
+					Region: region,
+					ID:     imageID,
+					Image:  image,
+				})
 
 				return nil
 			}, nil
@@ -332,23 +348,16 @@ func (p *stackit) Publish(ctx context.Context, flavor string, manifest *gardenli
 	if err != nil {
 		return nil, err
 	}
-	log.Info(ctx, "Images ready", "count", len(outImages))
-
-	outputImages := make([]stackitPublishedImage, 0, len(outImages))
-	for region, imageID := range outImages {
-		outputImages = append(outputImages, stackitPublishedImage{
-			Region: region,
-			ID:     imageID,
-			Image:  image,
-		})
-	}
+	log.Info(ctx, "Images ready", "count", len(outputImages))
 
 	return &stackitPublishingOutput{
 		Images: outputImages,
 	}, nil
 }
 
-func (p *stackit) createImage(ctx context.Context, region, image, arch string, requireUEFI, secureBoot bool) (string, string, error) {
+func (p *stackit) createImage(ctx context.Context, region, publishToken, image, arch string, requireUEFI, secureBoot bool) (string, string,
+	error,
+) {
 	var uefi *bool
 	if requireUEFI {
 		uefi = new(true)
@@ -361,7 +370,10 @@ func (p *stackit) createImage(ctx context.Context, region, image, arch string, r
 			Uefi:         uefi,
 		},
 		DiskFormat: "raw",
-		Name:       image,
+		Labels: map[string]any{
+			"publish_token": publishToken,
+		},
+		Name: image,
 	}
 
 	log.Info(ctx, "Creating image")
@@ -379,16 +391,49 @@ func (p *stackit) createImage(ctx context.Context, region, image, arch string, r
 	if err != nil {
 		return "", "", err
 	}
-
 	resilience.UpdateOperation(ctx, func(s *stackitOperationState) *stackitOperationState {
 		s.ID = r.Id
+		return s
+	})
+	ctx = log.WithValues(ctx, "imageID", r.Id)
+
+	err = p.removePublishToken(ctx, region, r.Id)
+	if err != nil {
+		return "", "", fmt.Errorf("cannot remove publish token from image ID %s: %w", r.Id, err)
+	}
+
+	err = p.deleteImages(ctx, region, publishToken)
+	if err != nil {
+		return "", "", fmt.Errorf("cannot delete images with publish token %s: %w", publishToken, err)
+	}
+	resilience.UpdateOperation(ctx, func(s *stackitOperationState) *stackitOperationState {
+		s.PublishToken = ""
 		return s
 	})
 
 	return r.Id, r.UploadUrl, nil
 }
 
+func (p *stackit) removePublishToken(ctx context.Context, region, imageID string) error {
+	log.Debug(ctx, "Updating image")
+	return p.environment().retrier.Do(ctx, "update image", func(ctx context.Context) error {
+		_, inErr := p.environment().client.DefaultAPI.UpdateImage(ctx, p.environment().roundTripper.projectID(), region,
+			imageID).UpdateImagePayload(iaas.UpdateImagePayload{
+			Labels: map[string]any{
+				"publish_token": nil,
+			},
+		}).Execute()
+		if inErr != nil {
+			return fmt.Errorf("cannot update image: %w", inErr)
+		}
+
+		return nil
+	})
+}
+
 func (p *stackit) putImageData(ctx context.Context, uploadURL string, source ObjectSource, key string) error {
+	ctx = log.WithValues(ctx, "key", key)
+
 	properties, err := source.GetProperties(ctx, key)
 	if err != nil {
 		return fmt.Errorf("cannot get object properties: %w", err)
@@ -402,9 +447,8 @@ func (p *stackit) putImageData(ctx context.Context, uploadURL string, source Obj
 	defer func() {
 		_ = obj.Close()
 	}()
-	ctx = log.WithValues(ctx, "key", key)
 
-	log.Info(ctx, "Uploading image data")
+	log.Debug(ctx, "Uploading image data")
 	err = p.environment().uploadRetrier.Do(ctx, "upload image", func(ctx context.Context) error {
 		_, inErr := obj.Seek(0, io.SeekStart)
 		if inErr != nil {
@@ -430,7 +474,7 @@ func (p *stackit) putImageData(ctx context.Context, uploadURL string, source Obj
 		}()
 
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			return fmt.Errorf("upload failed with status %s", resp.Status)
+			return fmt.Errorf("invalid response status: expected 2xx, got %d", resp.StatusCode)
 		}
 
 		inErr = resp.Body.Close()
@@ -453,6 +497,7 @@ func (p *stackit) putImageData(ctx context.Context, uploadURL string, source Obj
 }
 
 func (p *stackit) waitForImage(ctx context.Context, region, imageID string) error {
+	log.Debug(ctx, "Getting image")
 	return p.environment().imageRetrier.Do(ctx, "wait for image", func(ctx context.Context) error {
 		var status string
 		for status != "AVAILABLE" {
@@ -474,7 +519,7 @@ func (p *stackit) waitForImage(ctx context.Context, region, imageID string) erro
 
 			if status != "AVAILABLE" {
 				if status != "CREATING" {
-					return fmt.Errorf("image ID %s in region %s has status %s", imageID, region, status)
+					return fmt.Errorf("invalid image status: expected CREATING or AVAILABLE, got %q", status)
 				}
 
 				select {
@@ -548,7 +593,21 @@ func (p *stackit) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest,
 		removeImages.Go(func(ctx context.Context) error {
 			ctx = log.WithValues(ctx, "region", img.Region, "imageID", img.ID)
 
-			inErr := p.deleteImage(ctx, img.Region, img.ID, steamroll)
+			exists, inErr := p.imageExists(ctx, img.Region, img.ID)
+			if inErr != nil {
+				return fmt.Errorf("cannot check existence of image ID %s in region %s: %w", img.ID, img.Region, inErr)
+			}
+
+			if !exists {
+				if steamroll {
+					log.Debug(ctx, "Image not found but the steamroller keeps going")
+					return nil
+				}
+
+				return fmt.Errorf("missing image ID %s in region %s", img.ID, img.Region)
+			}
+
+			inErr = p.deleteImage(ctx, img.Region, img.ID)
 			if inErr != nil {
 				return fmt.Errorf("cannot delete image ID %s in region %s: %w", img.ID, img.Region, inErr)
 			}
@@ -559,27 +618,46 @@ func (p *stackit) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest,
 	return removeImages.Wait()
 }
 
-func (p *stackit) deleteImage(ctx context.Context, region, id string, steamroll bool) error {
-	log.Info(ctx, "Deleting image")
-	err := p.environment().retrier.Do(ctx, "delete image", func(ctx context.Context) error {
-		inErr := p.environment().client.DefaultAPI.DeleteImage(ctx, p.environment().roundTripper.projectID(), region, id).Execute()
+func (p *stackit) imageExists(ctx context.Context, region, imageID string) (bool, error) {
+	log.Debug(ctx, "Getting image")
+	var exists bool
+	err := p.environment().retrier.Do(ctx, "get image", func(ctx context.Context) error {
+		_, inErr := p.environment().client.DefaultAPI.GetImage(ctx, p.environment().roundTripper.projectID(), region, imageID).Execute()
 		if inErr != nil {
+			apiErr, ok := errors.AsType[*oapierror.GenericOpenAPIError](inErr)
+			if ok && apiErr.StatusCode == http.StatusNotFound {
+				return nil
+			}
+
+			return fmt.Errorf("cannot get image: %w", inErr)
+		}
+
+		exists = true
+
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+
+	return exists, nil
+}
+
+func (p *stackit) deleteImage(ctx context.Context, region, imageID string) error {
+	log.Info(ctx, "Deleting image")
+	return p.environment().retrier.Do(ctx, "delete image", func(ctx context.Context) error {
+		inErr := p.environment().client.DefaultAPI.DeleteImage(ctx, p.environment().roundTripper.projectID(), region, imageID).Execute()
+		if inErr != nil {
+			apiErr, ok := errors.AsType[*oapierror.GenericOpenAPIError](inErr)
+			if ok && apiErr.StatusCode == http.StatusNotFound {
+				return nil
+			}
+
 			return fmt.Errorf("cannot delete image: %w", inErr)
 		}
 
 		return nil
 	})
-	if err != nil {
-		apiErr, ok := errors.AsType[*oapierror.GenericOpenAPIError](err)
-		if steamroll && ok && apiErr.StatusCode == http.StatusNotFound {
-			log.Debug(ctx, "Image not found but the steamroller keeps going")
-			return nil
-		}
-
-		return err
-	}
-
-	return nil
 }
 
 func (p *stackit) RollbackDomain() string {
@@ -606,21 +684,64 @@ func (p *stackit) Rollback(ctx context.Context, operations map[string]resilience
 			continue
 		}
 
-		if state.ID != "" {
-			rollbackTasks.Go(func(ctx context.Context) error {
-				ctx = log.WithValues(ctx, "region", state.Region, "imageID", state.ID)
+		rollbackTasks.Go(func(ctx context.Context) error {
+			ctx = log.WithValues(ctx, "region", state.Region)
 
-				inErr := p.deleteImage(ctx, state.Region, state.ID, true)
+			var inErr error
+			if state.ID != "" {
+				ctx = log.WithValues(ctx, "imageID", state.ID)
+
+				inErr = p.deleteImage(ctx, state.Region, state.ID)
 				if inErr != nil {
 					return fmt.Errorf("cannot delete image ID %s in region %s: %w", state.ID, state.Region, inErr)
 				}
+			}
 
-				return nil
-			})
-		}
+			if state.PublishToken != "" {
+				ctx = log.WithValues(ctx, "publishToken", state.PublishToken)
+
+				inErr = p.deleteImages(ctx, state.Region, state.PublishToken)
+				if inErr != nil {
+					return fmt.Errorf("cannot delete images with publish token %s in region %s: %w", state.PublishToken, state.Region,
+						inErr)
+				}
+			}
+
+			return nil
+		})
 	}
 
 	return rollbackTasks.Wait()
+}
+
+func (p *stackit) deleteImages(ctx context.Context, region, publishToken string) error {
+	log.Debug(ctx, "Listing images")
+	var r *iaas.ImageListResponse
+	err := p.environment().retrier.Do(ctx, "list images", func(ctx context.Context) error {
+		var inErr error
+		r, inErr = p.environment().client.DefaultAPI.ListImages(ctx, p.environment().roundTripper.projectID(),
+			region).LabelSelector("publish_token=" + publishToken).Execute()
+		if inErr != nil {
+			return fmt.Errorf("cannot list images: %w", inErr)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	for _, img := range r.Items {
+		imageID := img.GetId()
+		imageCtx := log.WithValues(ctx, "strayImageID", imageID)
+
+		err = p.deleteImage(imageCtx, region, imageID)
+		if err != nil {
+			return fmt.Errorf("cannot delete image ID %s: %w", imageID, err)
+		}
+	}
+
+	return nil
 }
 
 func (p *stackit) Configure(rawCfg map[string]any) error {
@@ -648,9 +769,7 @@ func (p *stackit) Configure(rawCfg map[string]any) error {
 	}
 
 	environment := p.environment()
-	environment.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-		return int(environment.credsGen.Load())
-	}), guard.DelegatingTimeoutPolicy{})
+	environment.retrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
 	environment.uploadRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
 	environment.imageRetrier = guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.NewCustomTimeoutPolicy(stackitImageWaitTimeout))
 
@@ -672,7 +791,13 @@ func (*stackit) Configurables() []module.Configurable {
 }
 
 func (p *stackit) Start(ctx context.Context) error {
-	err := p.credsSource.AcquireCreds(ctx, credsprovider.CredsID{
+	var err error
+	p.world.transport, err = guard.NewRetryTransport()
+	if err != nil {
+		return fmt.Errorf("cannot create transport: %w", err)
+	}
+
+	err = p.credsSource.AcquireCreds(ctx, credsprovider.CredsID{
 		Type:   p.Type(),
 		Config: p.pubCfg.Config,
 		Role:   "target",

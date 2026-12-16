@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync/atomic"
 
@@ -29,13 +30,9 @@ func init() {
 	env.Clean("_X_AMZN_")
 
 	module.RegisterImpl(Category, "AWS", func(b *module.Base) StatePersistor {
-		p := &aws{
+		return &aws{
 			base: b,
 		}
-		p.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
-			return int(p.credsGen.Load())
-		}), guard.DelegatingTimeoutPolicy{})
-		return p
 	})
 }
 
@@ -54,6 +51,7 @@ type aws struct {
 	credentialsProvider awsCredentialsProvider
 	credsGen            atomic.Int64
 	retrier             guard.Retrier
+	uploadRetrier       guard.Retrier
 	s3Client            *s3.Client
 }
 
@@ -91,6 +89,16 @@ func (p *awsCredentialsProvider) Retrieve(context.Context) (awssdk.Credentials, 
 	}, nil
 }
 
+type awsConnectionErrorRetryable struct{}
+
+func (awsConnectionErrorRetryable) IsErrorRetryable(err error) awssdk.Ternary {
+	if guard.IsConnectionError(err) {
+		return awssdk.TrueTernary
+	}
+
+	return awssdk.UnknownTernary
+}
+
 func (p *aws) applyCredentials(ctx context.Context, rawCreds map[string]any) error {
 	var creds awsCredentials
 	err := parseCredentials(rawCreds, &creds)
@@ -115,13 +123,17 @@ func (p *aws) applyCredentials(ctx context.Context, rawCreds map[string]any) err
 
 	var awsCfg awssdk.Config
 	awsCfg, err = config.LoadDefaultConfig(ctx, config.WithLogger(logging.Nop{}), config.WithRegion(p.stateCfg.Region),
-		config.WithRetryer(func() awssdk.Retryer {
+		config.WithDefaultsMode(awssdk.DefaultsModeLegacy), config.WithSharedConfigFiles([]string{}),
+		config.WithSharedCredentialsFiles([]string{}), config.WithRetryer(func() awssdk.Retryer {
 			return retry.NewStandard(func(o *retry.StandardOptions) {
 				o.MaxAttempts = guard.Retries + 1
 				o.MaxBackoff = guard.RetryMaxDelay
 				o.RateLimiter = ratelimit.None
+				o.Retryables = append([]retry.IsErrorRetryable{awsConnectionErrorRetryable{}}, o.Retryables...)
 			})
 		}), config.WithHTTPClient(awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
+			t.DialContext = guard.TimeoutDialContext
+			t.TLSHandshakeTimeout = guard.Timeout
 			t.ResponseHeaderTimeout = guard.Timeout
 		})))
 	if err != nil {
@@ -145,62 +157,115 @@ func (p *aws) Load() ([]byte, error) {
 		return nil, errors.New("config or ID not set")
 	}
 
-	var r *s3.GetObjectOutput
-	err := p.retrier.Do(context.Background(), "get object", func(ctx context.Context) error {
+	reader, err := guard.NewRetryingReader(context.Background(), guard.CountingRetryPolicy{}, awsContentSource{
+		retrier:  p.retrier,
+		s3Client: p.s3Client,
+		bucket:   p.stateCfg.Bucket,
+		key:      p.key,
+	})
+	if err != nil {
+		_, ok := errors.AsType[*KeyNotFoundError](err)
+		if ok {
+			return nil, nil
+		}
+
+		return nil, err
+	}
+	defer func() {
+		_ = reader.Close()
+	}()
+
+	var rawState []byte
+	rawState, err = io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read object %s from bucket %s: %w", p.key, p.stateCfg.Bucket, err)
+	}
+
+	err = reader.Close()
+	if err != nil {
+		return nil, fmt.Errorf("cannot close object %s from bucket %s: %w", p.key, p.stateCfg.Bucket, err)
+	}
+
+	return rawState, nil
+}
+
+type awsContentSource struct {
+	retrier  guard.Retrier
+	s3Client *s3.Client
+	bucket   string
+	key      string
+}
+
+func (s awsContentSource) Open(ctx context.Context, offset int64, identity string) (guard.Content, error) {
+	input := &s3.GetObjectInput{
+		Bucket: &s.bucket,
+		Key:    &s.key,
+	}
+	if offset > 0 {
+		input.Range = new(fmt.Sprintf("bytes=%d-", offset))
+	}
+	if identity != "" {
+		input.IfMatch = &identity
+	}
+	var output *s3.GetObjectOutput
+	err := s.retrier.Do(ctx, "get object", func(ctx context.Context) error {
 		var inErr error
-		r, inErr = p.s3Client.GetObject(ctx, &s3.GetObjectInput{
-			Bucket: &p.stateCfg.Bucket,
-			Key:    &p.key,
-		})
+		output, inErr = s.s3Client.GetObject(ctx, input)
 		if inErr != nil {
-			return fmt.Errorf("cannot get object %s from bucket %s: %w", p.key, p.stateCfg.Bucket, inErr)
+			_, ok := errors.AsType[*s3types.NoSuchKey](inErr)
+			if ok {
+				inErr = &KeyNotFoundError{
+					err: inErr,
+				}
+			}
+
+			return fmt.Errorf("cannot get object %s from bucket %s: %w", s.key, s.bucket, inErr)
 		}
 
 		return nil
 	})
 	if err != nil {
-		_, ok := errors.AsType[*s3types.NoSuchKey](err)
-		if !ok {
-			return nil, err
-		}
-		return nil, nil
+		return guard.Content{}, err
 	}
-	defer func() {
-		_ = r.Body.Close()
-	}()
-
-	var buf bytes.Buffer
-	_, err = buf.ReadFrom(r.Body)
-	if err != nil {
-		return nil, fmt.Errorf("cannot read object %s from bucket %s: %w", p.key, p.stateCfg.Bucket, err)
+	if output.Body == nil {
+		return guard.Content{}, fmt.Errorf("cannot get object %s from bucket %s: missing body", s.key, s.bucket)
 	}
 
-	err = r.Body.Close()
-	if err != nil {
-		return nil, fmt.Errorf("cannot close object %s from bucket %s: %w", p.key, p.stateCfg.Bucket, err)
+	content := guard.Content{
+		ReadCloser: output.Body,
+		Size:       -1,
+		CanResume:  output.AcceptRanges != nil && *output.AcceptRanges == "bytes",
+	}
+	if output.ETag != nil {
+		content.Identity = *output.ETag
+	}
+	if output.ContentLength != nil {
+		content.Size = *output.ContentLength
 	}
 
-	return buf.Bytes(), nil
+	return content, nil
 }
 
-func (p *aws) Save(state []byte) error {
+func (p *aws) Save(rawState []byte) error {
 	if !p.isConfigured() {
 		return errors.New("config or ID not set")
 	}
 
-	return p.retrier.Do(context.Background(), "put object", func(ctx context.Context) error {
-		_, inErr := p.s3Client.PutObject(ctx, &s3.PutObjectInput{
-			Bucket:          &p.stateCfg.Bucket,
-			Key:             &p.key,
-			Body:            bytes.NewReader(state),
-			ContentEncoding: new("utf-8"),
-			ContentType:     new("application/json"),
-		})
-		if inErr != nil {
-			return fmt.Errorf("cannot put object %s to bucket %s: %w", p.key, p.stateCfg.Bucket, inErr)
-		}
+	return p.uploadRetrier.Do(context.Background(), "put object", func(ctx context.Context) error {
+		return p.retrier.Do(ctx, "put object", func(ctx context.Context) error {
+			_, inErr := p.s3Client.PutObject(ctx, &s3.PutObjectInput{
+				Bucket:          &p.stateCfg.Bucket,
+				Key:             &p.key,
+				Body:            bytes.NewReader(rawState),
+				ContentEncoding: new("utf-8"),
+				ContentType:     new("application/json"),
+			})
+			if inErr != nil {
+				return fmt.Errorf("cannot put object %s to bucket %s: %w", p.key, p.stateCfg.Bucket, inErr)
+			}
 
-		return nil
+			return nil
+		})
 	})
 }
 
@@ -215,7 +280,12 @@ func (p *aws) Clear() error {
 			Key:    &p.key,
 		})
 		if inErr != nil {
-			return fmt.Errorf("cannot delete object %s in bucket %s: %w", p.key, p.stateCfg.Bucket, inErr)
+			respErr, ok := errors.AsType[*awshttp.ResponseError](inErr)
+			if ok && respErr.HTTPStatusCode() == http.StatusNotFound {
+				return nil
+			}
+
+			return fmt.Errorf("cannot delete object %s from bucket %s: %w", p.key, p.stateCfg.Bucket, inErr)
 		}
 
 		return nil
@@ -237,6 +307,11 @@ func (p *aws) Configure(rawCfg map[string]any) error {
 		return errors.New("missing bucket")
 	}
 
+	p.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+		return int(p.credsGen.Load())
+	}), guard.DelegatingTimeoutPolicy{})
+	p.uploadRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
+
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
@@ -256,7 +331,7 @@ func (p *aws) Start(ctx context.Context) error {
 		Role:   "state",
 	}, p.applyCredentials)
 	if err != nil {
-		return fmt.Errorf("cannot acquire credentials: %w", err)
+		return fmt.Errorf("cannot acquire credentials for config %s: %w", p.stateCfg.Config, err)
 	}
 
 	return nil

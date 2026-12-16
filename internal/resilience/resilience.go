@@ -35,8 +35,17 @@ type StatePersistor interface {
 	SetID(id string)
 
 	Load() ([]byte, error)
-	Save(state []byte) error
+	Save(rawState []byte) error
 	Clear() error
+}
+
+// KeyNotFoundError wraps a source-specific error inficating that a given key is not present.
+type KeyNotFoundError struct {
+	err error
+}
+
+func (e *KeyNotFoundError) Error() string {
+	return e.err.Error()
 }
 
 type operationSet struct {
@@ -52,29 +61,29 @@ type operationDomain struct {
 }
 
 // WithStatePersistor stores a StatePersistor into the context.
-func WithStatePersistor(ctx context.Context, persistor StatePersistor, id string) context.Context {
+func WithStatePersistor(ctx context.Context, persistor StatePersistor, id string) (context.Context, error) {
 	persistor.SetID(id)
 
 	log.Debug(ctx, "Loading state", "persistor", persistor.Type())
-	state, err := persistor.Load()
+	rawState, err := persistor.Load()
 	if err != nil {
-		return ctx
+		return ctx, fmt.Errorf("cannot load state: %w", err)
 	}
 
 	opset := &operationSet{
 		persistor: persistor,
 	}
-	if state != nil {
-		err = json.Unmarshal(state, &opset.domains)
+	if rawState != nil {
+		err = json.Unmarshal(rawState, &opset.domains)
 		if err != nil {
-			return ctx
+			return ctx, fmt.Errorf("cannot decode state: %w", err)
 		}
 	}
 	if opset.domains == nil {
 		opset.domains = make(map[string]operationDomain)
 	}
 
-	return context.WithValue(ctx, ctxkSet{}, opset)
+	return context.WithValue(ctx, ctxkSet{}, opset), nil
 }
 
 // WithDomain stores a domain into the context.
@@ -291,14 +300,14 @@ func saveState(ctx context.Context, opset *operationSet) {
 		return
 	}
 
-	state, err := json.Marshal(opset.domains)
+	rawState, err := json.Marshal(opset.domains)
 	if err != nil {
 		opset.persistorErr = fmt.Errorf("cannot serialize state: %w", err)
 		return
 	}
 
 	log.Debug(ctx, "Saving state", "persistor", opset.persistor.Type())
-	err = opset.persistor.Save(state)
+	err = opset.persistor.Save(rawState)
 	if err != nil {
 		opset.persistorErr = fmt.Errorf("cannot save state: %w", err)
 		return

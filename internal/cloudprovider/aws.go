@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,7 @@ import (
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/logging"
+	"github.com/google/uuid"
 
 	"github.com/gardenlinux/glci/internal/concurrency"
 	"github.com/gardenlinux/glci/internal/credsprovider"
@@ -99,6 +101,8 @@ type awsSource struct {
 	credentialsProvider awsCredentialsProvider
 	credsGen            atomic.Int64
 	retrier             guard.Retrier
+	uploadRetrier       guard.Retrier
+	putMultipartRetrier guard.Retrier
 	s3Client            *s3.Client
 }
 
@@ -122,7 +126,8 @@ type awsEnvironment struct {
 	credentialsProvider awsCredentialsProvider
 	credsGen            atomic.Int64
 
-	retrier guard.Retrier
+	retrier              guard.Retrier
+	registerImageRetrier guard.Retrier
 
 	ec2Client *ec2.Client
 	regions   []string
@@ -157,11 +162,11 @@ func (p *awsTarget) isConfigured() bool {
 }
 
 type awsOperationState struct {
-	China    bool   `json:"china,omitzero"`
-	Region   string `json:"region,omitzero"`
-	Import   string `json:"import,omitzero"`
-	Snapshot string `json:"snapshot,omitzero"`
-	ID       string `json:"id,omitzero"`
+	China      bool   `json:"china,omitzero"`
+	Region     string `json:"region,omitzero"`
+	ImportTask string `json:"import_task,omitzero"`
+	Snapshot   string `json:"snapshot,omitzero"`
+	ID         string `json:"id,omitzero"`
 }
 
 type awsPublishingOutput struct {
@@ -233,7 +238,8 @@ func (p *awsSource) applyCredentials(ctx context.Context, rawCreds map[string]an
 
 	var awsCfg awssdk.Config
 	awsCfg, err = config.LoadDefaultConfig(ctx, config.WithLogger(logging.Nop{}), config.WithRegion(p.srcCfg.Region),
-		config.WithRetryer(func() awssdk.Retryer {
+		config.WithDefaultsMode(awssdk.DefaultsModeLegacy), config.WithSharedConfigFiles([]string{}),
+		config.WithSharedCredentialsFiles([]string{}), config.WithRetryer(func() awssdk.Retryer {
 			return retry.NewStandard(func(o *retry.StandardOptions) {
 				o.MaxAttempts = guard.Retries + 1
 				o.MaxBackoff = guard.RetryMaxDelay
@@ -241,7 +247,8 @@ func (p *awsSource) applyCredentials(ctx context.Context, rawCreds map[string]an
 				o.Retryables = append([]retry.IsErrorRetryable{awsConnectionErrorRetryable{}}, o.Retryables...)
 			})
 		}), config.WithHTTPClient(awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
-			t.DialContext = guard.TimeoutDialContext(t.DialContext, guard.Timeout)
+			t.DialContext = guard.TimeoutDialContext
+			t.TLSHandshakeTimeout = guard.Timeout
 			t.ResponseHeaderTimeout = guard.Timeout
 		})))
 	if err != nil {
@@ -287,7 +294,8 @@ func (p *awsTarget) applyCredentials(ctx context.Context, rawCreds map[string]an
 
 	var awsCfg awssdk.Config
 	awsCfg, err = config.LoadDefaultConfig(ctx, config.WithLogger(logging.Nop{}), config.WithRegion(region),
-		config.WithRetryer(func() awssdk.Retryer {
+		config.WithDefaultsMode(awssdk.DefaultsModeLegacy), config.WithSharedConfigFiles([]string{}),
+		config.WithSharedCredentialsFiles([]string{}), config.WithRetryer(func() awssdk.Retryer {
 			return retry.NewStandard(func(o *retry.StandardOptions) {
 				o.MaxAttempts = guard.Retries + 1
 				o.MaxBackoff = guard.RetryMaxDelay
@@ -295,7 +303,8 @@ func (p *awsTarget) applyCredentials(ctx context.Context, rawCreds map[string]an
 				o.Retryables = append([]retry.IsErrorRetryable{awsConnectionErrorRetryable{}}, o.Retryables...)
 			})
 		}), config.WithHTTPClient(awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
-			t.DialContext = guard.TimeoutDialContext(t.DialContext, guard.Timeout)
+			t.DialContext = guard.TimeoutDialContext
+			t.TLSHandshakeTimeout = guard.Timeout
 			t.ResponseHeaderTimeout = guard.Timeout
 		})))
 	if err != nil {
@@ -327,7 +336,7 @@ func (p *awsTarget) applyCredentials(ctx context.Context, rawCreds map[string]an
 }
 
 func (*awsTarget) listRegions(ctx context.Context, retrier guard.Retrier, ec2Client *ec2.Client) ([]string, error) {
-	log.Debug(ctx, "Listing available regions")
+	log.Debug(ctx, "Describing regions")
 	var r *ec2.DescribeRegionsOutput
 	err := retrier.Do(ctx, "describe regions", func(ctx context.Context) error {
 		var inErr error
@@ -415,7 +424,8 @@ func (p *awsSource) Get(ctx context.Context, key string) (io.ReadCloser, error) 
 	if p.s3Client == nil {
 		return nil, errors.New("config not set")
 	}
-	log.Debug(ctx, "Getting object", "bucket", p.srcCfg.Bucket, "key", key)
+	ctx = log.WithValues(ctx, "awsBucket", p.srcCfg.Bucket)
+	log.Debug(ctx, "Getting object")
 
 	return guard.NewRetryingReader(ctx, guard.CountingRetryPolicy{}, awsContentSource{
 		retrier:  p.retrier,
@@ -447,17 +457,21 @@ func (s awsContentSource) Open(ctx context.Context, offset int64, identity strin
 	err := s.retrier.Do(ctx, "get object", func(ctx context.Context) error {
 		var inErr error
 		output, inErr = s.s3Client.GetObject(ctx, input)
-		return inErr
-	})
-	if err != nil {
-		_, ok := errors.AsType[*s3types.NoSuchKey](err)
-		if ok {
-			err = &KeyNotFoundError{
-				err: err,
+		if inErr != nil {
+			_, ok := errors.AsType[*s3types.NoSuchKey](inErr)
+			if ok {
+				inErr = &KeyNotFoundError{
+					err: inErr,
+				}
 			}
+
+			return fmt.Errorf("cannot get object %s from bucket %s: %w", s.key, s.bucket, inErr)
 		}
 
-		return guard.Content{}, fmt.Errorf("cannot get object %s from bucket %s: %w", s.key, s.bucket, err)
+		return nil
+	})
+	if err != nil {
+		return guard.Content{}, err
 	}
 	if output.Body == nil {
 		return guard.Content{}, fmt.Errorf("cannot get object %s from bucket %s: missing body", s.key, s.bucket)
@@ -499,7 +513,8 @@ func (p *awsSource) GetURL(ctx context.Context, key string) (string, error) {
 	if p.s3Client == nil {
 		return "", errors.New("config not set")
 	}
-	log.Debug(ctx, "Getting presigned URL", "bucket", p.srcCfg.Bucket, "key", key)
+	ctx = log.WithValues(ctx, "awsBucket", p.srcCfg.Bucket)
+	log.Debug(ctx, "Getting presigned URL")
 	var presigned *signer.PresignedHTTPRequest
 	err := p.retrier.Do(ctx, "presign get object", func(ctx context.Context) error {
 		presignClient := s3.NewPresignClient(p.s3Client, func(o *s3.PresignOptions) {
@@ -557,7 +572,8 @@ func (p *awsSource) getS3Properties(ctx context.Context, key string) (s3Properti
 	if p.s3Client == nil {
 		return s3Properties{}, errors.New("config not set")
 	}
-	log.Debug(ctx, "Heading object", "bucket", p.srcCfg.Bucket, "key", key)
+	ctx = log.WithValues(ctx, "awsBucket", p.srcCfg.Bucket)
+	log.Debug(ctx, "Heading object")
 	var r *s3.HeadObjectOutput
 	err := p.retrier.Do(ctx, "head object", func(ctx context.Context) error {
 		var inErr error
@@ -651,7 +667,8 @@ func (p *awsSource) Delete(ctx context.Context, key string, steamroll bool) erro
 		return errors.New("config not set")
 	}
 
-	log.Debug(ctx, "Heading object", "bucket", p.srcCfg.Bucket, "key", key)
+	ctx = log.WithValues(ctx, "awsBucket", p.srcCfg.Bucket)
+	log.Debug(ctx, "Heading object")
 	err := p.retrier.Do(ctx, "head object", func(ctx context.Context) error {
 		_, inErr := p.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
 			Bucket: &p.srcCfg.Bucket,
@@ -673,13 +690,18 @@ func (p *awsSource) Delete(ctx context.Context, key string, steamroll bool) erro
 		return err
 	}
 
-	log.Debug(ctx, "Deleting object", "bucket", p.srcCfg.Bucket, "key", key)
+	log.Debug(ctx, "Deleting object")
 	return p.retrier.Do(ctx, "delete object", func(ctx context.Context) error {
 		_, inErr := p.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
 			Bucket: &p.srcCfg.Bucket,
 			Key:    &key,
 		})
 		if inErr != nil {
+			respErr, ok := errors.AsType[*awshttp.ResponseError](inErr)
+			if ok && respErr.HTTPStatusCode() == http.StatusNotFound {
+				return nil
+			}
+
 			return fmt.Errorf("cannot delete object %s from bucket %s: %w", key, p.srcCfg.Bucket, inErr)
 		}
 
@@ -689,6 +711,38 @@ func (p *awsSource) Delete(ctx context.Context, key string, steamroll bool) erro
 
 func (p *awsSource) Put(ctx context.Context, key string, object io.Reader, contentType string) error {
 	return p.put(ctx, key, object, contentType, "")
+}
+
+type awsETagMismatchError struct {
+	expectedETag string
+	actualETag   string
+}
+
+func (e *awsETagMismatchError) Error() string {
+	return fmt.Sprintf("uploaded object has wrong ETag, expected %q, got %q", e.expectedETag, e.actualETag)
+}
+
+type awsETagMismatchAwarePolicy struct {
+	policy guard.RetryPolicy
+}
+
+func (p awsETagMismatchAwarePolicy) Begin() guard.RetryDecider {
+	return &awsETagMismatchAwareDecider{
+		decider: p.policy.Begin(),
+	}
+}
+
+type awsETagMismatchAwareDecider struct {
+	decider guard.RetryDecider
+}
+
+func (d *awsETagMismatchAwareDecider) NextRetry(err error) (time.Duration, bool) {
+	_, ok := errors.AsType[*awsETagMismatchError](err)
+	if ok {
+		return guard.RetryBaseDelay, false
+	}
+
+	return d.decider.NextRetry(err)
 }
 
 func (p *awsSource) put(ctx context.Context, key string, object io.Reader, contentType, expectedETag string) error {
@@ -703,34 +757,68 @@ func (p *awsSource) put(ctx context.Context, key string, object io.Reader, conte
 			return fmt.Errorf("cannot open object: %w", err)
 		}
 
-		var data []byte
-		data, err = io.ReadAll(object)
+		var rawObject []byte
+		rawObject, err = io.ReadAll(object)
 		if err != nil {
 			return fmt.Errorf("cannot read object: %w", err)
 		}
 
-		obj = guard.NewBufferRangeSource(data)
+		obj = guard.NewBufferRangeSource(rawObject)
 	}
 	defer func() {
 		_ = obj.Close()
 	}()
 
 	size := obj.Size()
-	ctx = log.WithValues(ctx, "bucket", p.srcCfg.Bucket, "key", key, "size", size)
+	ctx = log.WithValues(ctx, "awsBucket", p.srcCfg.Bucket, "size", size)
+
+	if expectedETag != "" {
+		err = validateETagLayout(expectedETag, size)
+		if err != nil {
+			return fmt.Errorf("cannot put object %s to bucket %s: %w", key, p.srcCfg.Bucket, err)
+		}
+	}
 
 	log.Debug(ctx, "Putting object")
-	if size <= multipartThreshold {
-		err = p.putSinglepart(ctx, key, obj, size, contentType, expectedETag)
-	} else {
-		err = p.putMultipart(ctx, key, obj, size, contentType, expectedETag)
-	}
+	err = p.uploadRetrier.Do(ctx, "put object", func(ctx context.Context) error {
+		var inErr error
+		if size <= multipartThreshold {
+			inErr = p.putSinglepart(ctx, key, obj, size, contentType, expectedETag)
+		} else {
+			inErr = p.putMultipart(ctx, key, obj, size, contentType, expectedETag)
+		}
+		if inErr != nil {
+			return fmt.Errorf("cannot put object %s to bucket %s: %w", key, p.srcCfg.Bucket, inErr)
+		}
+
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("cannot put object %s to bucket %s: %w", key, p.srcCfg.Bucket, err)
+		return err
 	}
 
 	err = obj.Close()
 	if err != nil {
 		return fmt.Errorf("cannot close object: %w", err)
+	}
+
+	return nil
+}
+
+func validateETagLayout(eTag string, size int64) error {
+	_, suffix, ok := strings.Cut(eTag, "-")
+
+	if size <= multipartThreshold {
+		if ok {
+			return fmt.Errorf("cannot reproduce ETag %q with a single-part upload", eTag)
+		}
+
+		return nil
+	}
+
+	numParts := int((size + multipartPartSize - 1) / multipartPartSize)
+	if !ok || suffix != strconv.Itoa(numParts) {
+		return fmt.Errorf("cannot reproduce ETag %q with %d parts", eTag, numParts)
 	}
 
 	return nil
@@ -779,7 +867,10 @@ func (p *awsSource) putSinglepart(ctx context.Context, key string, object guard.
 	}
 
 	if expectedETag != "" && expectedETag != eTag {
-		return fmt.Errorf("uploaded object has wrong ETag, expected %q, got %q", expectedETag, eTag)
+		return &awsETagMismatchError{
+			expectedETag: expectedETag,
+			actualETag:   eTag,
+		}
 	}
 
 	err = reader.Close()
@@ -790,28 +881,28 @@ func (p *awsSource) putSinglepart(ctx context.Context, key string, object guard.
 	return nil
 }
 
-type invalidUploadError struct{}
+type awsInvalidUploadError struct{}
 
-func (*invalidUploadError) Error() string {
+func (*awsInvalidUploadError) Error() string {
 	return "multipart upload contains invalid parts"
 }
 
-type invalidUploadAwarePolicy struct {
+type awsInvalidUploadAwarePolicy struct {
 	policy guard.RetryPolicy
 }
 
-func (p invalidUploadAwarePolicy) Begin() guard.RetryDecider {
-	return &invalidUploadAwareDecider{
+func (p awsInvalidUploadAwarePolicy) Begin() guard.RetryDecider {
+	return &awsInvalidUploadAwareDecider{
 		decider: p.policy.Begin(),
 	}
 }
 
-type invalidUploadAwareDecider struct {
+type awsInvalidUploadAwareDecider struct {
 	decider guard.RetryDecider
 }
 
-func (d *invalidUploadAwareDecider) NextRetry(err error) (time.Duration, bool) {
-	_, ok := errors.AsType[*invalidUploadError](err)
+func (d *awsInvalidUploadAwareDecider) NextRetry(err error) (time.Duration, bool) {
+	_, ok := errors.AsType[*awsInvalidUploadError](err)
 	if ok {
 		return guard.RetryBaseDelay, true
 	}
@@ -828,9 +919,7 @@ func (p *awsSource) putMultipart(ctx context.Context, key string, object guard.R
 	numParts := int((size + multipartPartSize - 1) / multipartPartSize)
 	ctx = log.WithValues(ctx, "totalParts", numParts)
 
-	return guard.NewRetrier(invalidUploadAwarePolicy{
-		policy: guard.DelegatingRetryPolicy{},
-	}, guard.DelegatingTimeoutPolicy{}).Do(ctx, "put object", func(ctx context.Context) error {
+	return p.putMultipartRetrier.Do(ctx, "put object", func(ctx context.Context) error {
 		var uploadID string
 		var parts []s3types.CompletedPart
 		var resumable bool
@@ -879,16 +968,19 @@ func (p *awsSource) putMultipart(ctx context.Context, key string, object guard.R
 			}
 
 			if assembledETag != expectedETag {
-				if !resumable {
-					return fmt.Errorf("uploaded object has wrong ETag, expected %q, got %q", expectedETag, assembledETag)
-				}
-
 				inErr = p.abortUpload(ctx, key, uploadID)
 				if inErr != nil {
 					return inErr
 				}
 
-				return &invalidUploadError{}
+				if !resumable {
+					return &awsETagMismatchError{
+						expectedETag: expectedETag,
+						actualETag:   assembledETag,
+					}
+				}
+
+				return &awsInvalidUploadError{}
 			}
 		}
 
@@ -971,6 +1063,8 @@ func (p *awsSource) listMultipartUploads(ctx context.Context, key string) ([]str
 func (p *awsSource) listCompletedParts(ctx context.Context, key, uploadID string, numParts int, size int64) ([]s3types.CompletedPart, int,
 	error,
 ) {
+	ctx = log.WithValues(ctx, "uploadId", uploadID)
+	log.Debug(ctx, "Listing parts")
 	input := &s3.ListPartsInput{
 		Bucket:   &p.srcCfg.Bucket,
 		Key:      &key,
@@ -1161,6 +1255,10 @@ func (p *awsSource) abortUpload(ctx context.Context, key, uploadID string) error
 			UploadId: &uploadID,
 		})
 		if inErr != nil {
+			if awsErrorCode(inErr) == "NoSuchUpload" {
+				return nil
+			}
+
 			return fmt.Errorf("cannot abort multipart upload: %w", inErr)
 		}
 
@@ -1182,11 +1280,56 @@ func (p *awsSource) completeUpload(ctx context.Context, key, uploadID string, pa
 			},
 		})
 		if inErr != nil {
+			if awsErrorCode(inErr) == "NoSuchUpload" {
+				validateErr := p.validateCompletedUpload(ctx, key, parts)
+				if validateErr != nil {
+					return fmt.Errorf("cannot complete multipart upload: %w", errors.Join(inErr, validateErr))
+				}
+
+				return nil
+			}
+
 			return fmt.Errorf("cannot complete multipart upload: %w", inErr)
 		}
 
 		return nil
 	})
+}
+
+func (p *awsSource) validateCompletedUpload(ctx context.Context, key string, parts []s3types.CompletedPart) error {
+	expectedETag, err := p.assembleETag(parts)
+	if err != nil {
+		return fmt.Errorf("cannot assemble uploaded object ETag: %w", err)
+	}
+
+	log.Debug(ctx, "Heading object")
+	var r *s3.HeadObjectOutput
+	r, err = p.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: &p.srcCfg.Bucket,
+		Key:    &key,
+	})
+	if err != nil {
+		return fmt.Errorf("cannot head object: %w", err)
+	}
+	if r.ETag == nil {
+		return errors.New("cannot head object: missing ETag")
+	}
+
+	actualETag := strings.Trim(*r.ETag, "\"")
+	if actualETag != expectedETag {
+		return fmt.Errorf("invalid object ETag: expected %q, got %q", expectedETag, actualETag)
+	}
+
+	return nil
+}
+
+func awsErrorCode(err error) string {
+	apiErr, ok := errors.AsType[smithy.APIError](err)
+	if !ok {
+		return ""
+	}
+
+	return apiErr.ErrorCode()
 }
 
 func (p *awsTarget) Destinations(manifest *gardenlinux.Manifest) []Destination {
@@ -1268,7 +1411,7 @@ func (p *awsTarget) Publish(ctx context.Context, flavor string, manifest *garden
 
 	ctx = log.WithValues(ctx, "image", image, "architecture", arch, "requireUEFI", requireUEFI, "secureBoot", secureBoot)
 
-	outputImages := make([]awsPublishedImage, 0, 4)
+	outputImages := make([]awsPublishedImage, 0, len(p.environment(false).regions)+len(p.environment(true).regions))
 	publish := concurrency.NewActivitySync(ctx)
 
 	publish.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
@@ -1350,7 +1493,7 @@ func (p *awsTarget) publish(ctx context.Context, source ObjectSource, key, image
 		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot register image %s from snapshot %s: %w", image, snapshot, err))
 	}
 
-	images := make(map[string]string, len(regions))
+	outputImages := make([]awsPublishedImage, 0, len(regions))
 	publishImages := concurrency.NewActivitySync(ctx)
 	for _, toRegion := range regions {
 		publishImages.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
@@ -1384,7 +1527,12 @@ func (p *awsTarget) publish(ctx context.Context, source ObjectSource, key, image
 			resilience.CompleteOperation(ctx)
 
 			return func() error {
-				images[toRegion] = localID
+				outputImages = append(outputImages, awsPublishedImage{
+					Cloud:  cld,
+					Region: toRegion,
+					ID:     localID,
+					Image:  image,
+				})
 
 				return nil
 			}, nil
@@ -1394,17 +1542,7 @@ func (p *awsTarget) publish(ctx context.Context, source ObjectSource, key, image
 	if err != nil {
 		return nil, err
 	}
-	log.Info(ctx, "Images ready", "count", len(images))
-
-	outputImages := make([]awsPublishedImage, 0, len(images))
-	for r, id := range images {
-		outputImages = append(outputImages, awsPublishedImage{
-			Cloud:  cld,
-			Region: r,
-			ID:     id,
-			Image:  image,
-		})
-	}
+	log.Info(ctx, "Images ready", "count", len(outputImages))
 
 	return outputImages, nil
 }
@@ -1448,6 +1586,7 @@ func (*awsTarget) prepareSecureBoot(ctx context.Context, source ObjectSource, ma
 			if inErr != nil {
 				return fmt.Errorf("missing efivars: %w", inErr)
 			}
+			ctx = log.WithValues(ctx, "key", efivarsFile.Key)
 
 			var efivars []byte
 			efivars, inErr = getObjectBytes(ctx, source, efivarsFile.Key)
@@ -1478,10 +1617,12 @@ func (p *awsTarget) importSnapshot(ctx context.Context, source ObjectSource, key
 	ctx = log.WithValues(ctx, "key", key)
 
 	log.Info(ctx, "Importing snapshot")
+	clientToken := uuid.NewString()
 	var r *ec2.ImportSnapshotOutput
 	err := p.environment(china).retrier.Do(ctx, "import snapshot", func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.environment(china).ec2Client.ImportSnapshot(ctx, &ec2.ImportSnapshotInput{
+			ClientToken: &clientToken,
 			DiskContainer: &ec2types.SnapshotDiskContainer{
 				Description: &image,
 				Format:      new("raw"),
@@ -1506,11 +1647,12 @@ func (p *awsTarget) importSnapshot(ctx context.Context, source ObjectSource, key
 	}
 	importTaskID := *r.ImportTaskId
 	resilience.UpdateOperation(ctx, func(s *awsOperationState) *awsOperationState {
-		s.Import = importTaskID
+		s.ImportTask = importTaskID
 		return s
 	})
-	ctx = log.WithValues(ctx, "taskId", importTaskID)
+	ctx = log.WithValues(ctx, "importTaskID", importTaskID)
 
+	log.Debug(ctx, "Describing import snapshot tasks")
 	var snapshot string
 	status := "active"
 	for status == "active" {
@@ -1551,13 +1693,13 @@ func (p *awsTarget) importSnapshot(ctx context.Context, source ObjectSource, key
 		}
 	}
 	if status != "completed" {
-		return "", fmt.Errorf("unknown import task status %s in bucket %s", status, bucket)
+		return "", fmt.Errorf("invalid import task status: expected completed, got %q", status)
 	}
 	if snapshot == "" {
 		return "", fmt.Errorf("cannot describe import snapshot tasks with ID %s: missing snapshot ID", *r.ImportTaskId)
 	}
 	resilience.UpdateOperation(ctx, func(s *awsOperationState) *awsOperationState {
-		s.Import = ""
+		s.ImportTask = ""
 		s.Snapshot = snapshot
 		return s
 	})
@@ -1567,7 +1709,7 @@ func (p *awsTarget) importSnapshot(ctx context.Context, source ObjectSource, key
 }
 
 func (p *awsTarget) attachTags(ctx context.Context, obj string, tags []ec2types.Tag, china bool) error {
-	log.Debug(ctx, "Attaching tags", "object", obj)
+	log.Debug(ctx, "Creating tags")
 	return p.environment(china).retrier.Do(ctx, "create tags", func(ctx context.Context) error {
 		_, inErr := p.environment(china).ec2Client.CreateTags(ctx, &ec2.CreateTagsInput{
 			Resources: []string{obj},
@@ -1579,6 +1721,35 @@ func (p *awsTarget) attachTags(ctx context.Context, obj string, tags []ec2types.
 
 		return nil
 	})
+}
+
+type awsDuplicateImageError struct{}
+
+func (*awsDuplicateImageError) Error() string {
+	return "image name in use by a duplicate image"
+}
+
+type awsDuplicateImageAwarePolicy struct {
+	policy guard.RetryPolicy
+}
+
+func (p awsDuplicateImageAwarePolicy) Begin() guard.RetryDecider {
+	return &awsDuplicateImageAwareDecider{
+		decider: p.policy.Begin(),
+	}
+}
+
+type awsDuplicateImageAwareDecider struct {
+	decider guard.RetryDecider
+}
+
+func (d *awsDuplicateImageAwareDecider) NextRetry(err error) (time.Duration, bool) {
+	_, ok := errors.AsType[*awsDuplicateImageError](err)
+	if ok {
+		return guard.RetryBaseDelay, true
+	}
+
+	return d.decider.NextRetry(err)
 }
 
 func (p *awsTarget) registerImage(ctx context.Context, snapshot, image string, arch ec2types.ArchitectureValues, requireUEFI bool,
@@ -1612,11 +1783,20 @@ func (p *awsTarget) registerImage(ctx context.Context, snapshot, image string, a
 
 	log.Info(ctx, "Registering image")
 	var r *ec2.RegisterImageOutput
-	err := p.environment(china).retrier.Do(ctx, "register image", func(ctx context.Context) error {
+	err := p.environment(china).registerImageRetrier.Do(ctx, "register image", func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.environment(china).ec2Client.RegisterImage(ctx, &params)
 		if inErr != nil {
-			return fmt.Errorf("cannot register image: %w", inErr)
+			if awsErrorCode(inErr) != "InvalidAMIName.Duplicate" {
+				return fmt.Errorf("cannot register image: %w", inErr)
+			}
+
+			deregisterErr := p.deregisterDuplicateImage(ctx, image, snapshot, china)
+			if deregisterErr != nil {
+				return fmt.Errorf("cannot register image: %w", errors.Join(inErr, deregisterErr))
+			}
+
+			return &awsDuplicateImageError{}
 		}
 
 		return nil
@@ -1637,12 +1817,53 @@ func (p *awsTarget) registerImage(ctx context.Context, snapshot, image string, a
 	return imageID, nil
 }
 
+func (p *awsTarget) deregisterDuplicateImage(ctx context.Context, image, snapshot string, china bool) error {
+	log.Debug(ctx, "Describing images")
+	r, err := p.environment(china).ec2Client.DescribeImages(ctx, &ec2.DescribeImagesInput{
+		Owners: []string{"self"},
+		Filters: []ec2types.Filter{{
+			Name:   new("name"),
+			Values: []string{image},
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("cannot describe images: %w", err)
+	}
+	if len(r.Images) != 1 || r.Images[0].ImageId == nil {
+		return fmt.Errorf("invalid duplicate image: expected 1, got %d", len(r.Images))
+	}
+	duplicate := r.Images[0]
+
+	var found bool
+	for _, mapping := range duplicate.BlockDeviceMappings {
+		if mapping.Ebs != nil && mapping.Ebs.SnapshotId != nil && *mapping.Ebs.SnapshotId == snapshot {
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("duplicate image %s was not registered from snapshot %s", *duplicate.ImageId, snapshot)
+	}
+
+	log.Info(ctx, "Deregistering image", "duplicateImageID", *duplicate.ImageId)
+	_, err = p.environment(china).ec2Client.DeregisterImage(ctx, &ec2.DeregisterImageInput{
+		ImageId:                   duplicate.ImageId,
+		DeleteAssociatedSnapshots: new(false),
+	})
+	if err != nil {
+		return fmt.Errorf("cannot deregister duplicate image %s: %w", *duplicate.ImageId, err)
+	}
+
+	return nil
+}
+
 func (p *awsTarget) copyImage(ctx context.Context, image, imageID, region, toRegion string, china bool) (string, error) {
 	log.Info(ctx, "Copying image")
+	clientToken := uuid.NewString()
 	var r *ec2.CopyImageOutput
 	err := p.environment(china).retrier.Do(ctx, "copy image", func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.environment(china).ec2Client.CopyImage(ctx, &ec2.CopyImageInput{
+			ClientToken:   &clientToken,
 			Name:          &image,
 			SourceImageId: &imageID,
 			SourceRegion:  &region,
@@ -1670,6 +1891,7 @@ func (p *awsTarget) copyImage(ctx context.Context, image, imageID, region, toReg
 }
 
 func (p *awsTarget) waitForImage(ctx context.Context, imageID, region string, china bool) error {
+	log.Debug(ctx, "Describing images")
 	var state ec2types.ImageState
 	for state != ec2types.ImageStateAvailable {
 		var r *ec2.DescribeImagesOutput
@@ -1694,7 +1916,7 @@ func (p *awsTarget) waitForImage(ctx context.Context, imageID, region string, ch
 
 		if state != ec2types.ImageStateAvailable {
 			if state != ec2types.ImageStatePending {
-				return fmt.Errorf("image has state %s", state)
+				return fmt.Errorf("invalid image state: expected pending or available, got %q", state)
 			}
 
 			select {
@@ -1710,7 +1932,7 @@ func (p *awsTarget) waitForImage(ctx context.Context, imageID, region string, ch
 }
 
 func (p *awsTarget) makePublic(ctx context.Context, imageID, region string, china bool) error {
-	log.Debug(ctx, "Adding launch permission to image")
+	log.Debug(ctx, "Modifying image attribute")
 	return p.environment(china).retrier.Do(ctx, "modify image attribute", func(ctx context.Context) error {
 		_, inErr := p.environment(china).ec2Client.ModifyImageAttribute(ctx, &ec2.ModifyImageAttributeInput{
 			ImageId:   &imageID,
@@ -1785,11 +2007,11 @@ func (p *awsTarget) Unpublish(ctx context.Context, manifest *gardenlinux.Manifes
 	deregisterImages := concurrency.NewActivity(ctx)
 	for _, img := range pubOut.Images {
 		deregisterImages.Go(func(ctx context.Context) error {
-			lctx := log.WithValues(ctx, "cloud", img.Cloud, "region", img.Region, "imageID", img.ID, "image", img.Image)
+			ctx = log.WithValues(ctx, "cloud", img.Cloud, "region", img.Region, "imageID", img.ID, "image", img.Image)
 
 			china := img.Cloud == "china"
 
-			inErr := p.deregisterImage(lctx, img.ID, img.Region, steamroll, china)
+			inErr := p.deregisterImage(ctx, img.ID, img.Region, steamroll, china)
 			if inErr != nil {
 				return fmt.Errorf("cannot deregister image ID %s in region %s: %w", img.ID, img.Region, inErr)
 			}
@@ -1801,27 +2023,87 @@ func (p *awsTarget) Unpublish(ctx context.Context, manifest *gardenlinux.Manifes
 }
 
 func (p *awsTarget) deregisterImage(ctx context.Context, imageID, region string, steamroll, china bool) error {
+	log.Debug(ctx, "Describing images")
+	var imageExists bool
+	var snapshots []string
+	err := p.environment(china).retrier.Do(ctx, "describe images", func(ctx context.Context) error {
+		r, inErr := p.environment(china).ec2Client.DescribeImages(ctx, &ec2.DescribeImagesInput{
+			ImageIds: []string{imageID},
+		}, overrideRegion(region))
+		if inErr != nil {
+			switch awsErrorCode(inErr) {
+			case "InvalidAMIID.NotFound", "InvalidAMIID.Unavailable":
+				return nil
+			}
+
+			return fmt.Errorf("cannot describe image: %w", inErr)
+		}
+
+		imageExists = slices.ContainsFunc(r.Images, func(image ec2types.Image) bool {
+			return image.State != ec2types.ImageStateDeregistered
+		})
+		snapshots = nil
+		for _, image := range r.Images {
+			for _, mapping := range image.BlockDeviceMappings {
+				if mapping.Ebs != nil && mapping.Ebs.SnapshotId != nil {
+					snapshots = append(snapshots, *mapping.Ebs.SnapshotId)
+				}
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !imageExists {
+		if steamroll {
+			log.Debug(ctx, "Image not found but the steamroller keeps going")
+			return nil
+		}
+
+		return errors.New("missing image")
+	}
+
 	log.Info(ctx, "Deregistering image")
 	var r *ec2.DeregisterImageOutput
-	err := p.environment(china).retrier.Do(ctx, "deregister image", func(ctx context.Context) error {
+	err = p.environment(china).retrier.Do(ctx, "deregister image", func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.environment(china).ec2Client.DeregisterImage(ctx, &ec2.DeregisterImageInput{
 			ImageId:                   &imageID,
 			DeleteAssociatedSnapshots: new(true),
 		}, overrideRegion(region))
 		if inErr != nil {
+			switch awsErrorCode(inErr) {
+			case "InvalidAMIID.NotFound", "InvalidAMIID.Unavailable":
+				imageExists = false
+
+				return nil
+			}
+
 			return fmt.Errorf("cannot deregister image: %w", inErr)
 		}
 
 		return nil
 	})
 	if err != nil {
-		apiErr, ok := errors.AsType[*smithy.GenericAPIError](err)
-		if steamroll && ok && apiErr.Code == "InvalidAMIID.Unavailable" {
-			log.Debug(ctx, "Image not found but the steamroller keeps going")
-			return nil
-		}
 		return err
+	}
+	if !imageExists {
+		for _, snapshot := range snapshots {
+			snapshotCtx := log.WithValues(ctx, "snapshot", snapshot)
+
+			err = p.deleteSnapshotIfExists(snapshotCtx, snapshot, region, china)
+			if err != nil {
+				if awsErrorCode(err) == "InvalidSnapshot.InUse" {
+					continue
+				}
+
+				return fmt.Errorf("cannot delete snapshot %s: %w", snapshot, err)
+			}
+		}
+
+		return nil
 	}
 	if r.Return != nil && !*r.Return {
 		return errors.New("cannot deregister image: operation failed")
@@ -1864,13 +2146,13 @@ func (p *awsTarget) Rollback(ctx context.Context, operations map[string]resilien
 			continue
 		}
 
-		if state.Import != "" {
+		if state.ImportTask != "" {
 			rollbackTasks.Go(func(ctx context.Context) error {
-				ctx = log.WithValues(ctx, "region", state.Region, "importTask", state.Import)
+				ctx = log.WithValues(ctx, "region", state.Region, "importTaskID", state.ImportTask)
 
-				inErr := p.deleteSnapshotFromImportTask(ctx, state.Import, state.Region, true, state.China)
+				inErr := p.deleteSnapshotFromImportTask(ctx, state.ImportTask, state.Region, true, state.China)
 				if inErr != nil {
-					return fmt.Errorf("cannot delete snapshot from task ID %s in region %s: %w", state.Import, state.Region, inErr)
+					return fmt.Errorf("cannot delete snapshot from import task %s in region %s: %w", state.ImportTask, state.Region, inErr)
 				}
 
 				return nil
@@ -1907,7 +2189,7 @@ func (p *awsTarget) Rollback(ctx context.Context, operations map[string]resilien
 }
 
 func (p *awsTarget) deleteSnapshotFromImportTask(ctx context.Context, importTaskID, region string, steamroll, china bool) error {
-	log.Debug(ctx, "Determining snapshot")
+	log.Debug(ctx, "Describing import snapshot tasks")
 	var snapshot string
 	status := "active"
 	for status == "active" {
@@ -1967,27 +2249,54 @@ func (p *awsTarget) deleteSnapshotFromImportTask(ctx context.Context, importTask
 }
 
 func (p *awsTarget) deleteSnapshot(ctx context.Context, snapshot, region string, steamroll, china bool) error {
+	log.Debug(ctx, "Describing snapshots")
+	var snapshotExists bool
+	err := p.environment(china).retrier.Do(ctx, "describe snapshots", func(ctx context.Context) error {
+		r, inErr := p.environment(china).ec2Client.DescribeSnapshots(ctx, &ec2.DescribeSnapshotsInput{
+			SnapshotIds: []string{snapshot},
+		}, overrideRegion(region))
+		if inErr != nil {
+			if awsErrorCode(inErr) == "InvalidSnapshot.NotFound" {
+				return nil
+			}
+
+			return fmt.Errorf("cannot describe snapshot: %w", inErr)
+		}
+		snapshotExists = len(r.Snapshots) > 0
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !snapshotExists {
+		if steamroll {
+			log.Debug(ctx, "Snapshot not found but the steamroller keeps going")
+			return nil
+		}
+
+		return errors.New("missing snapshot")
+	}
+
+	return p.deleteSnapshotIfExists(ctx, snapshot, region, china)
+}
+
+func (p *awsTarget) deleteSnapshotIfExists(ctx context.Context, snapshot, region string, china bool) error {
 	log.Info(ctx, "Deleting snapshot")
-	err := p.environment(china).retrier.Do(ctx, "delete snapshot", func(ctx context.Context) error {
+	return p.environment(china).retrier.Do(ctx, "delete snapshot", func(ctx context.Context) error {
 		_, inErr := p.environment(china).ec2Client.DeleteSnapshot(ctx, &ec2.DeleteSnapshotInput{
 			SnapshotId: &snapshot,
 		}, overrideRegion(region))
 		if inErr != nil {
+			if awsErrorCode(inErr) == "InvalidSnapshot.NotFound" {
+				return nil
+			}
+
 			return fmt.Errorf("cannot delete snapshot: %w", inErr)
 		}
 
 		return nil
 	})
-	if err != nil {
-		apiErr, ok := errors.AsType[*smithy.GenericAPIError](err)
-		if steamroll && ok && apiErr.Code == "InvalidSnapshot.NotFound" {
-			log.Debug(ctx, "Snapshot not found but the steamroller keeps going")
-			return nil
-		}
-		return err
-	}
-
-	return nil
 }
 
 func (p *awsSource) Configure(rawCfg map[string]any) error {
@@ -2008,6 +2317,12 @@ func (p *awsSource) Configure(rawCfg map[string]any) error {
 	p.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
 		return int(p.credsGen.Load())
 	}), guard.DelegatingTimeoutPolicy{})
+	p.uploadRetrier = guard.NewRetrier(awsETagMismatchAwarePolicy{
+		policy: guard.CountingRetryPolicy{},
+	}, guard.DelegatingTimeoutPolicy{})
+	p.putMultipartRetrier = guard.NewRetrier(awsInvalidUploadAwarePolicy{
+		policy: guard.DelegatingRetryPolicy{},
+	}, guard.DelegatingTimeoutPolicy{})
 
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
 	if err != nil {
@@ -2085,12 +2400,22 @@ func (p *awsTarget) Configure(rawCfg map[string]any) error {
 	worldEnv.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
 		return int(worldEnv.credsGen.Load())
 	}), guard.DelegatingTimeoutPolicy{})
+	worldEnv.registerImageRetrier = guard.NewRetrier(awsDuplicateImageAwarePolicy{
+		policy: guard.NewGenerationalRetryPolicy(func() int {
+			return int(worldEnv.credsGen.Load())
+		}),
+	}, guard.DelegatingTimeoutPolicy{})
 
 	if p.enableChina {
 		chinaEnv := p.environment(true)
 		chinaEnv.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
 			return int(chinaEnv.credsGen.Load())
 		}), guard.DelegatingTimeoutPolicy{})
+		chinaEnv.registerImageRetrier = guard.NewRetrier(awsDuplicateImageAwarePolicy{
+			policy: guard.NewGenerationalRetryPolicy(func() int {
+				return int(chinaEnv.credsGen.Load())
+			}),
+		}, guard.DelegatingTimeoutPolicy{})
 	}
 
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)

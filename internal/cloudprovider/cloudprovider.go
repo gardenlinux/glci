@@ -481,8 +481,8 @@ func getSeekableObject(ctx context.Context, source ObjectSource, key string) (io
 		_ = object.Close()
 	}()
 
-	var data []byte
-	data, err = io.ReadAll(object)
+	var rawObject []byte
+	rawObject, err = io.ReadAll(object)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read object: %w", err)
 	}
@@ -493,7 +493,7 @@ func getSeekableObject(ctx context.Context, source ObjectSource, key string) (io
 	}
 
 	return readSeekNopCloser{
-		ReadSeeker: bytes.NewReader(data),
+		ReadSeeker: bytes.NewReader(rawObject),
 	}, nil
 }
 
