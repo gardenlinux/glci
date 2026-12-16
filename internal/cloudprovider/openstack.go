@@ -37,7 +37,7 @@ func init() {
 
 	module.RegisterImpl(PublishingTargetCategory, "OpenStack", func(b *module.Base) PublishingTarget {
 		return &openstack{
-			base: b,
+			Base: b,
 		}
 	})
 }
@@ -59,9 +59,8 @@ func (p *openstack) PrimarySource() ObjectSource {
 }
 
 type openstack struct {
+	*module.Base
 	nonFusableTarget
-
-	base *module.Base
 
 	credsSource credsprovider.CredsSource
 	source      ObjectSource
@@ -803,18 +802,18 @@ func (p *openstack) Configure(rawCfg map[string]any) error {
 		}
 	}
 
-	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
+	err = module.RegisterTypeRef[credsprovider.CredsSource](p.Base, p, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ObjectSource](p, &p.source, p.pubCfg.Source)
+	err = module.RegisterRef[ObjectSource](p.Base, p, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}
 
 	if p.pubCfg.SourceChina != "" {
-		err = p.base.RegisterRef[MirrorObjectSource](p, &p.sourceChina, p.pubCfg.SourceChina)
+		err = module.RegisterRef[MirrorObjectSource](p.Base, p, &p.sourceChina, p.pubCfg.SourceChina)
 		if err != nil {
 			return fmt.Errorf("cannot register source: %w", err)
 		}

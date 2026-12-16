@@ -13,12 +13,6 @@ import (
 	"github.com/gardenlinux/glci/internal/graph"
 )
 
-// Configurable is anything that can be configured from a raw config map and report nested configurables.
-type Configurable interface {
-	Configure(rawCfg map[string]any) error
-	Configurables() []Configurable
-}
-
 // Module is a Configurable with a Start/Stop lifecycle.
 type Module interface {
 	Configurable
@@ -27,29 +21,51 @@ type Module interface {
 	Stop(ctx context.Context) error
 }
 
-// Base is the handle a Configurable holds (or embeds via Root) to participate in the module framework.
-type Base struct {
-	root *Root
-	id   string
+// Configurable is anything that can be configured from a raw config map and report nested configurables.
+type Configurable interface {
+	Configure(rawCfg map[string]any) error
+	Configurables() []Configurable
+
+	base() *Base
 }
 
-// ID returns the config ID under which the module was registered, or "" if it has none.
-func (b *Base) ID() string {
-	return b.id
+// Base is the handle a Configurable embeds to participate in the module framework.
+type Base struct {
+	root *Root
+
+	id   string
+	lazy bool
+
+	attachedStarts []Configurable
+}
+
+// NewBase returns a new Base in the same tree as parent.
+func NewBase(parent *Base, lazy bool) *Base {
+	return &Base{
+		root: parent.root,
+		lazy: lazy,
+	}
+}
+
+//nolint:unused // Part of Configurable and embedded elsewhere.
+func (b *Base) base() *Base {
+	return b
 }
 
 // Root is embedded in the root Configurable and exposes root-only operations.
 type Root struct {
 	*Base
 
-	self              Configurable
+	self Configurable
+
 	namedModules      map[string]Module
 	namedModuleSlices map[string][]Module
+	refs              []refEntry
+	deps              map[Configurable][]Configurable
 
 	startedModulesMtx sync.Mutex
 	startedModules    map[Module]int
 
-	refs       []refEntry
 	configured bool
 }
 
@@ -88,17 +104,27 @@ func (r *Root) Init(rawCfg map[string]any) error {
 
 	var refErrs []error
 	for i := range r.refs {
-		var targets []Module
-		targets, err = r.refs[i].resolve(r, modules)
+		var refTargets []Module
+		refTargets, err = r.refs[i].resolve(r, modules)
 		if err != nil {
 			refErrs = append(refErrs, err)
 			continue
 		}
 
-		r.refs[i].targets = targets
+		r.refs[i].targets = refTargets
 	}
 	if len(refErrs) > 0 {
 		return fmt.Errorf("invalid configuration: %w", errors.Join(refErrs...))
+	}
+
+	err = r.checkLazyRefs()
+	if err != nil {
+		return fmt.Errorf("invalid configuration: %w", err)
+	}
+
+	err = r.buildDeps()
+	if err != nil {
+		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
 	err = r.checkCycles()
@@ -117,7 +143,7 @@ func (r *Root) AllModules() ([]Module, error) {
 		return c.Configurables(), nil
 	})
 	if err != nil {
-		return nil, wrapCycleErr(err, "ownership")
+		return nil, r.wrapCycleErr(err, "ownership")
 	}
 
 	var modules []Module
@@ -131,16 +157,74 @@ func (r *Root) AllModules() ([]Module, error) {
 	return modules, nil
 }
 
-func (r *Root) checkCycles() error {
-	_, err := graph.ReverseTopologicalSort([]Configurable{r.self}, r.dependencies())
+func (r *Root) checkLazyRefs() error {
+	var errs []error
+	for i := range r.refs {
+		if r.refs[i].owner.base().lazy {
+			continue
+		}
+
+		for _, t := range r.refs[i].targets {
+			if t.base().lazy {
+				errs = append(errs, fmt.Errorf("non-lazy %T cannot reference lazy %T", r.refs[i].owner, t))
+			}
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func (r *Root) buildDeps() error {
+	configurables, err := graph.ReachableSet([]Configurable{r.self}, func(c Configurable) ([]Configurable, error) {
+		return c.Configurables(), nil
+	})
 	if err != nil {
-		return wrapCycleErr(err, "reference")
+		return err
+	}
+
+	r.deps = make(map[Configurable][]Configurable, len(configurables))
+	for _, c := range configurables {
+		r.deps[c] = c.Configurables()
+	}
+
+	for _, ref := range r.refs {
+		for _, t := range ref.targets {
+			r.deps[ref.owner] = append(r.deps[ref.owner], t)
+		}
+	}
+
+	for c := range r.deps {
+		rawDeps := r.deps[c]
+		seen := make(map[Configurable]struct{}, len(rawDeps))
+		deps := make([]Configurable, 0, len(rawDeps))
+		for _, d := range rawDeps {
+			_, ok := seen[d]
+			if ok {
+				continue
+			}
+			seen[d] = struct{}{}
+
+			deps = append(deps, d)
+		}
+
+		r.deps[c] = deps
 	}
 
 	return nil
 }
 
-func wrapCycleErr(err error, label string) error {
+func (r *Root) checkCycles() error {
+	_, err := graph.ReverseTopologicalSort([]Configurable{r.self}, func(c Configurable) ([]Configurable, error) {
+		return r.deps[c], nil
+	})
+	if err != nil {
+		return r.wrapCycleErr(err, "reference")
+	}
+
+	return nil
+}
+
+func (*Root) wrapCycleErr(err error, label string) error {
 	cycleErr, ok := errors.AsType[*graph.CycleError[Configurable]](err)
 	if !ok {
 		return err
@@ -152,21 +236,6 @@ func wrapCycleErr(err error, label string) error {
 	}
 
 	return fmt.Errorf("%s cycle: %v", label, nodes)
-}
-
-func (r *Root) dependencies() func(Configurable) ([]Configurable, error) {
-	edges := make(map[Configurable][]Module)
-	for _, ref := range r.refs {
-		edges[ref.owner] = append(edges[ref.owner], ref.targets...)
-	}
-
-	return func(c Configurable) ([]Configurable, error) {
-		deps := c.Configurables()
-		for _, dep := range edges[c] {
-			deps = append(deps, dep)
-		}
-		return deps, nil
-	}
 }
 
 func (r *Root) registerID(id string, m Module) error {
@@ -200,7 +269,7 @@ func (r *Root) registerModuleSliceID(id string, s []Module) error {
 }
 
 // RegisterRef registers a reference to a single module identified by id.
-func (b *Base) RegisterRef[T Module](owner Configurable, ptr *T, id string) error {
+func RegisterRef[T Module](b *Base, owner Configurable, ptr *T, id string) error {
 	if b.root.configured {
 		return errors.New("cannot register reference: base already configured")
 	}
@@ -230,7 +299,7 @@ func (b *Base) RegisterRef[T Module](owner Configurable, ptr *T, id string) erro
 }
 
 // RegisterSliceRef registers a reference to a named slice of modules identified by id.
-func (b *Base) RegisterSliceRef[T Module](owner Configurable, ptr *[]T, id string) error {
+func RegisterSliceRef[T Module](b *Base, owner Configurable, ptr *[]T, id string) error {
 	if b.root.configured {
 		return errors.New("cannot register reference: base already configured")
 	}
@@ -265,7 +334,7 @@ func (b *Base) RegisterSliceRef[T Module](owner Configurable, ptr *[]T, id strin
 }
 
 // RegisterTypeRef registers a reference to the unique module satisfying T.
-func (b *Base) RegisterTypeRef[T Module](owner Configurable, ptr *T) error {
+func RegisterTypeRef[T Module](b *Base, owner Configurable, ptr *T) error {
 	if b.root.configured {
 		return errors.New("cannot register reference: base already configured")
 	}
@@ -292,7 +361,7 @@ func (b *Base) RegisterTypeRef[T Module](owner Configurable, ptr *T) error {
 }
 
 // RegisterSliceTypeRef registers a reference to every module satisfying T, in YAML appearance order.
-func (b *Base) RegisterSliceTypeRef[T Module](owner Configurable, ptr *[]T) error {
+func RegisterSliceTypeRef[T Module](b *Base, owner Configurable, ptr *[]T) error {
 	if b.root.configured {
 		return errors.New("cannot register reference: base already configured")
 	}

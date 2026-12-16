@@ -14,7 +14,7 @@ import (
 func init() {
 	module.RegisterImpl(OCMTargetCategory, "File", func(b *module.Base) OCMTarget {
 		return &file{
-			base: b,
+			Base: b,
 		}
 	})
 }
@@ -24,7 +24,7 @@ func (*file) Type() string {
 }
 
 type file struct {
-	base *module.Base
+	*module.Base
 
 	fileCfg fileOCMConfig
 }

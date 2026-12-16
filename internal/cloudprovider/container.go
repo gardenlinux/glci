@@ -26,7 +26,7 @@ func init() {
 	module.RegisterImpl(PublishingTargetCategory, "Container", func(b *module.Base) PublishingTarget {
 		p := &containerTarget{
 			ociTarget: &ociTarget{
-				base:                         b,
+				Base:                         b,
 				typeName:                     "Container",
 				publishingGroupsFromManifest: true,
 			},

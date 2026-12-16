@@ -7,10 +7,11 @@ import (
 
 	"github.com/gardenlinux/glci/internal/concurrency"
 	"github.com/gardenlinux/glci/internal/graph"
+	"github.com/gardenlinux/glci/internal/log"
 )
 
-// Start starts the modules reachable from targets. The returned stop function stops them.
-func (r *Root) Start(ctx context.Context, targets ...Configurable) (func() error, error) {
+// Start starts the modules reachable from targets. The returned stop function stops them. A lazy start skips modules marked lazy.
+func (r *Root) Start(ctx context.Context, lazy bool, targets ...Configurable) (func(context.Context) error, error) {
 	if !r.configured {
 		return nil, errors.New("not configured")
 	}
@@ -18,67 +19,13 @@ func (r *Root) Start(ctx context.Context, targets ...Configurable) (func() error
 	r.startedModulesMtx.Lock()
 	defer r.startedModulesMtx.Unlock()
 
-	deps := r.dependencies()
-	configurables, err := graph.ReverseTopologicalSort(targets, deps)
+	configurables, err := r.start(ctx, lazy, targets)
 	if err != nil {
-		return nil, wrapCycleErr(err, "dependency")
-	}
-
-	var modules []Module
-	moduleDeps := make(map[Module][]Module)
-	for _, c := range configurables {
-		m, ok := c.(Module)
-		if !ok {
-			continue
-		}
-
-		modules = append(modules, m)
-
-		var ns []Configurable
-		ns, err = deps(m)
-		if err != nil {
-			return nil, fmt.Errorf("cannot get dependencies of %T: %w", m, err)
-		}
-
-		var d Module
-		for _, n := range ns {
-			d, ok = n.(Module)
-			if ok {
-				moduleDeps[m] = append(moduleDeps[m], d)
-			}
-		}
-	}
-
-	var started []Module
-	err = concurrency.RunTasksSync(ctx, modules, func(m Module) ([]Module, error) {
-		return moduleDeps[m], nil
-	}, func(ctx context.Context, m Module) (concurrency.ResultSyncFunc, error) {
-		if r.startedModules[m] != 0 {
-			return nil, nil
-		}
-
-		inErr := m.Start(ctx)
-		if inErr != nil {
-			return nil, fmt.Errorf("cannot start %T: %w", m, inErr)
-		}
-
-		return func() error {
-			started = append(started, m)
-
-			return nil
-		}, nil
-	}, concurrency.FailureModeSkipDependents)
-	if err != nil {
-		stopErr := stop(context.WithoutCancel(ctx), started, moduleDeps)
-		return nil, errors.Join(err, stopErr)
-	}
-
-	for _, m := range modules {
-		r.startedModules[m]++
+		return nil, err
 	}
 
 	var stopped bool
-	return func() error {
+	return func(ctx context.Context) error {
 		r.startedModulesMtx.Lock()
 		defer r.startedModulesMtx.Unlock()
 
@@ -87,38 +34,132 @@ func (r *Root) Start(ctx context.Context, targets ...Configurable) (func() error
 		}
 		stopped = true
 
-		var stoppable []Module
-		for _, m := range modules {
+		for i := 0; i < len(configurables); i++ {
+			b := configurables[i].base()
+			configurables = append(configurables, b.attachedStarts...)
+			b.attachedStarts = nil
+		}
+
+		finished := make(map[Module]struct{})
+		for _, c := range configurables {
+			m, ok := c.(Module)
+			if !ok {
+				continue
+			}
+
 			r.startedModules[m]--
 			if r.startedModules[m] == 0 {
 				delete(r.startedModules, m)
-				stoppable = append(stoppable, m)
+				finished[m] = struct{}{}
 			}
 		}
 
-		return stop(context.WithoutCancel(ctx), stoppable, moduleDeps)
+		return r.stop(ctx, configurables, finished)
 	}, nil
 }
 
-func stop(ctx context.Context, modules []Module, moduleDeps map[Module][]Module) error {
-	stoppable := make(map[Module]struct{}, len(modules))
-	for _, m := range modules {
-		stoppable[m] = struct{}{}
+// StartAttached starts targets and ties their lifetime to b, stopping them when b is stopped. A lazy start skips modules marked lazy.
+func (b *Base) StartAttached(ctx context.Context, lazy bool, targets ...Configurable) error {
+	if !b.root.configured {
+		return errors.New("not configured")
 	}
 
-	stopAfter := make(map[Module][]Module)
-	for _, m := range modules {
-		for _, d := range moduleDeps[m] {
-			_, ok := stoppable[d]
-			if ok {
-				stopAfter[d] = append(stopAfter[d], m)
+	b.root.startedModulesMtx.Lock()
+	defer b.root.startedModulesMtx.Unlock()
+
+	configurables, err := b.root.start(ctx, lazy, targets)
+	if err != nil {
+		return err
+	}
+
+	b.attachedStarts = append(b.attachedStarts, configurables...)
+
+	return nil
+}
+
+func (r *Root) start(ctx context.Context, lazy bool, targets []Configurable) ([]Configurable, error) {
+	configurables, err := r.selectConfigurables(lazy, targets)
+	if err != nil {
+		return nil, err
+	}
+
+	var startedModules []Module
+	err = concurrency.RunTasksSync(ctx, configurables, r.localDeps(configurables, false),
+		func(ctx context.Context, c Configurable) (concurrency.ResultSyncFunc, error) {
+			m, ok := c.(Module)
+			if !ok {
+				return nil, nil
 			}
+
+			if r.startedModules[m] != 0 {
+				return nil, nil
+			}
+
+			log.Debug(ctx, "Starting module", "module", fmt.Sprintf("%T", m))
+			inErr := m.Start(ctx)
+			if inErr != nil {
+				return nil, fmt.Errorf("cannot start %T: %w", m, inErr)
+			}
+
+			return func() error {
+				startedModules = append(startedModules, m)
+
+				return nil
+			}, nil
+		}, concurrency.FailureModeSkipDependents)
+	if err != nil {
+		started := make(map[Module]struct{}, len(startedModules))
+		for _, m := range startedModules {
+			started[m] = struct{}{}
+		}
+
+		stopErr := r.stop(context.WithoutCancel(ctx), configurables, started)
+		return nil, errors.Join(err, stopErr)
+	}
+
+	for _, c := range configurables {
+		m, ok := c.(Module)
+		if ok {
+			r.startedModules[m]++
 		}
 	}
 
-	return concurrency.RunTasks(ctx, modules, func(m Module) ([]Module, error) {
-		return stopAfter[m], nil
-	}, func(ctx context.Context, m Module) error {
+	return configurables, nil
+}
+
+func (r *Root) selectConfigurables(lazy bool, targets []Configurable) ([]Configurable, error) {
+	candidates, err := graph.ReachableSet(targets, func(c Configurable) ([]Configurable, error) {
+		return r.deps[c], nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	configurables := make([]Configurable, 0, len(candidates))
+	for _, c := range candidates {
+		if lazy && c.base().lazy {
+			continue
+		}
+
+		configurables = append(configurables, c)
+	}
+
+	return configurables, nil
+}
+
+func (r *Root) stop(ctx context.Context, configurables []Configurable, targets map[Module]struct{}) error {
+	return concurrency.RunTasks(ctx, configurables, r.localDeps(configurables, true), func(ctx context.Context, c Configurable) error {
+		m, ok := c.(Module)
+		if !ok {
+			return nil
+		}
+
+		_, ok = targets[m]
+		if !ok {
+			return nil
+		}
+
+		log.Debug(ctx, "Stopping module", "module", fmt.Sprintf("%T", m))
 		inErr := m.Stop(ctx)
 		if inErr != nil {
 			return fmt.Errorf("cannot stop %T: %w", m, inErr)
@@ -126,4 +167,31 @@ func stop(ctx context.Context, modules []Module, moduleDeps map[Module][]Module)
 
 		return nil
 	}, concurrency.FailureModeContinue)
+}
+
+func (r *Root) localDeps(configurables []Configurable, reverse bool) func(Configurable) ([]Configurable, error) {
+	local := make(map[Configurable]struct{}, len(configurables))
+	for _, c := range configurables {
+		local[c] = struct{}{}
+	}
+
+	neighbors := make(map[Configurable][]Configurable, len(configurables))
+	for _, c := range configurables {
+		for _, d := range r.deps[c] {
+			_, ok := local[d]
+			if !ok {
+				continue
+			}
+
+			if reverse {
+				neighbors[d] = append(neighbors[d], c)
+			} else {
+				neighbors[c] = append(neighbors[c], d)
+			}
+		}
+	}
+
+	return func(c Configurable) ([]Configurable, error) {
+		return neighbors[c], nil
+	}
 }

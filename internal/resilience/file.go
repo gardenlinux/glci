@@ -13,7 +13,7 @@ import (
 func init() {
 	module.RegisterImpl(Category, "File", func(b *module.Base) StatePersistor {
 		return &file{
-			base: b,
+			Base: b,
 		}
 	})
 }
@@ -23,7 +23,7 @@ func (*file) Type() string {
 }
 
 type file struct {
-	base *module.Base
+	*module.Base
 
 	key string
 }

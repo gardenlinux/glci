@@ -50,7 +50,7 @@ type parallelActivity struct {
 
 func (a *parallelActivity) Go(run ActivityFunc) {
 	//nolint:contextcheck // Forwards caller context, not parallel's group context.
-	a.exec.Go(func(_ context.Context) error {
+	a.exec.Go(func(context.Context) error {
 		inErr := run(a.ctx)
 		if inErr != nil {
 			inErr = logOnce(a.ctx, inErr)
@@ -133,7 +133,7 @@ type parallelActivitySync struct {
 
 func (a *parallelActivitySync) Go(run ActivitySyncFunc) {
 	//nolint:contextcheck // Forwards caller context, not parallel's group context.
-	a.exec.Go(func(_ context.Context) (ResultSyncFunc, error) {
+	a.exec.Go(func(context.Context) (ResultSyncFunc, error) {
 		rf, inErr := run(a.ctx)
 		if inErr != nil {
 			inErr = logOnce(a.ctx, inErr)

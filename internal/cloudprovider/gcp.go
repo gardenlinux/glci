@@ -64,7 +64,7 @@ func init() {
 
 	module.RegisterImpl(PublishingTargetCategory, "GCP", func(b *module.Base) PublishingTarget {
 		return &gcp{
-			base: b,
+			Base: b,
 		}
 	})
 }
@@ -86,10 +86,9 @@ func (p *gcp) PrimarySource() ObjectSource {
 }
 
 type gcp struct {
+	*module.Base
 	nonFusableTarget
 	noReplicationsTarget
-
-	base *module.Base
 
 	credsSource credsprovider.CredsSource
 	source      ObjectSource
@@ -1055,12 +1054,12 @@ func (p *gcp) Configure(rawCfg map[string]any) error {
 	}), guard.DelegatingTimeoutPolicy{})
 	environment.uploadRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
 
-	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
+	err = module.RegisterTypeRef[credsprovider.CredsSource](p.Base, p, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ObjectSource](p, &p.source, p.pubCfg.Source)
+	err = module.RegisterRef[ObjectSource](p.Base, p, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}

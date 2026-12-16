@@ -39,7 +39,7 @@ type GLCI struct {
 func New(rawCfg map[string]any) (*GLCI, error) {
 	g := &GLCI{}
 	g.Root = module.NewRoot(g)
-	g.Publisher = publisher.NewPublisher(g.Base)
+	g.Publisher = publisher.NewPublisher(module.NewBase(g.Base, false))
 	err := g.Init(rawCfg)
 	if err != nil {
 		return nil, err

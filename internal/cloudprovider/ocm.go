@@ -26,7 +26,7 @@ import (
 func init() {
 	module.RegisterImpl(OCMTargetCategory, "OCI", func(b *module.Base) OCMTarget {
 		p := &ocmTarget{
-			base: b,
+			Base: b,
 		}
 		p.world.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
 			return int(p.world.credsGen.Load())
@@ -42,7 +42,7 @@ func (*ocmTarget) Type() string {
 }
 
 type ocmTarget struct {
-	base *module.Base
+	*module.Base
 
 	credsSource credsprovider.CredsSource
 
@@ -263,7 +263,7 @@ func (p *ocmTarget) Configure(rawCfg map[string]any) error {
 	p.world.registryCredential.registry = reference.Registry
 	p.credsType = ociCredsType(reference.Registry)
 
-	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
+	err = module.RegisterTypeRef[credsprovider.CredsSource](p.Base, p, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
