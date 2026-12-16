@@ -193,6 +193,8 @@ func (p *rbscTarget) Publish(ctx context.Context, flavor string, manifest *garde
 func (p *rbscTarget) addObject(ctx context.Context, store *orasfile.Store, path gardenlinux.ObjectRef, arch string) (
 	specsv1.Descriptor, string, error,
 ) {
+	ctx = log.WithValues(ctx, "key", path.Key)
+
 	properties, err := p.source.GetProperties(ctx, path.Key)
 	if err != nil {
 		return specsv1.Descriptor{}, "", fmt.Errorf("cannot get object properties: %w", err)
@@ -309,20 +311,17 @@ func (p *rbscTarget) Fuse(ctx context.Context, manifests []*gardenlinux.Manifest
 	}
 	ctx = log.WithValues(ctx, "digest", descriptor.Digest)
 
-	ctx = resilience.BeginOperation(ctx, "fuse/"+ref+"/"+manifests[0].Version, &ociOperationState{})
-
 	log.Info(ctx, "Fusing OCI artifacts")
 
-	log.Debug(ctx, "Tagging artifact")
-	err = repository.pushReference(ctx, descriptor, bytes.NewReader(rawIndex), manifests[0].Version)
+	ctx = resilience.BeginOperation(ctx, "fuse/"+ref+"/"+manifests[0].Version, &ociOperationState{
+		Repository: ref,
+		Tag:        manifests[0].Version,
+	})
+	log.Debug(ctx, "Pushing image index")
+	err = repository.pushReference(ctx, descriptor, rawIndex, manifests[0].Version)
 	if err != nil {
 		return nil, resilience.FailOperation(ctx, err)
 	}
-	resilience.UpdateOperation(ctx, func(s *ociOperationState) *ociOperationState {
-		s.Repository = ref
-		s.Tag = manifests[0].Version
-		return s
-	})
 	resilience.CompleteOperation(ctx)
 
 	return ociPublishingOutput{

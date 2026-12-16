@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/retry"
 	"github.com/aliyun/credentials-go/credentials"
 	"github.com/aliyun/credentials-go/credentials/providers"
+	"github.com/google/uuid"
 
 	"github.com/gardenlinux/glci/internal/concurrency"
 	"github.com/gardenlinux/glci/internal/credsprovider"
@@ -37,13 +40,22 @@ const (
 
 //nolint:gochecknoinits // Required for automatic registration.
 func init() {
+	var invalidDebug bool
+	for flag := range strings.SplitSeq(os.Getenv("DEBUG"), ",") {
+		switch flag {
+		case "credential", "dara", "tea":
+			invalidDebug = true
+		}
+	}
+
 	env.Clean("ALIBABA_")
 	env.Clean("DEBUG")
 	env.Clean("OSS_")
 
 	module.RegisterImpl(PublishingTargetCategory, "Aliyun", func(b *module.Base) PublishingTarget {
 		return &aliyun{
-			base: b,
+			base:         b,
+			invalidDebug: invalidDebug,
 		}
 	})
 }
@@ -70,6 +82,8 @@ type aliyun struct {
 
 	base *module.Base
 
+	invalidDebug bool
+
 	credsSource credsprovider.CredsSource
 	source      ObjectSource
 
@@ -82,9 +96,13 @@ type aliyunEnvironment struct {
 	credentialsProvider aliyunCredentialsProvider
 	credsGen            atomic.Int64
 
-	retrier      guard.Retrier
-	ecsRetrier   guard.Retrier
-	imageRetrier guard.Retrier
+	retrier            guard.Retrier
+	storageRetrier     guard.Retrier
+	uploadRetrier      guard.Retrier
+	imageRetrier       guard.Retrier
+	deleteImageRetrier guard.Retrier
+
+	runtimeOptions *dara.RuntimeOptions
 
 	ossClient  *oss.Client
 	ecsClients map[string]*client.Client
@@ -105,10 +123,12 @@ func (p *aliyun) isConfigured() bool {
 }
 
 type aliyunOperationState struct {
-	Region string `json:"region,omitzero"`
-	Blob   string `json:"blob,omitzero"`
-	ID     string `json:"id,omitzero"`
-	Public bool   `json:"public,omitzero"`
+	Region     string   `json:"region,omitzero"`
+	Blob       string   `json:"blob,omitzero"`
+	ID         string   `json:"id,omitzero"`
+	ImportTask string   `json:"import_task,omitzero"`
+	Snapshots  []string `json:"snapshots,omitempty"`
+	Public     bool     `json:"public,omitzero"`
 }
 
 type aliyunPublishingOutput struct {
@@ -116,9 +136,10 @@ type aliyunPublishingOutput struct {
 }
 
 type aliyunPublishedImage struct {
-	Region string `yaml:"region_id"`
-	ID     string `yaml:"image_id"`
-	Image  string `yaml:"image_name"`
+	Region    string   `yaml:"region_id"`
+	ID        string   `yaml:"image_id"`
+	Image     string   `yaml:"image_name"`
+	Snapshots []string `yaml:"snapshot_ids"`
 }
 
 type aliyunCredentials struct {
@@ -208,10 +229,23 @@ func (p *aliyun) applyCredentials(ctx context.Context, rawCreds map[string]any) 
 		provider: &environment.credentialsProvider,
 	})
 
+	var transport http.RoundTripper
+	transport, err = guard.NewRetryTransport()
+	if err != nil {
+		return err
+	}
+
+	ecsHTTPClient := aliyunHTTPClient{
+		client: &http.Client{
+			Transport: transport,
+		},
+	}
+
 	var ecsClient *client.Client
 	ecsClient, err = client.NewClient(&utils.Config{
 		RegionId:   &p.pubCfg.Region,
 		Credential: ecsCredential,
+		HttpClient: ecsHTTPClient,
 	})
 	if err != nil {
 		return fmt.Errorf("cannot create ecs client: %w", err)
@@ -242,6 +276,7 @@ func (p *aliyun) applyCredentials(ctx context.Context, rawCreds map[string]any) 
 		ecsClients[region], err = client.NewClient(&utils.Config{
 			RegionId:   &region,
 			Credential: ecsCredential,
+			HttpClient: ecsHTTPClient,
 		})
 		if err != nil {
 			return fmt.Errorf("cannot create client for region %s: %w", region, err)
@@ -254,20 +289,25 @@ func (p *aliyun) applyCredentials(ctx context.Context, rawCreds map[string]any) 
 	return nil
 }
 
-func (*aliyun) listRegions(ctx context.Context, retrier guard.Retrier, c *client.Client) ([]string, error) {
+type aliyunHTTPClient struct {
+	client *http.Client
+}
+
+func (c aliyunHTTPClient) Call(req *http.Request, _ *http.Transport) (*http.Response, error) {
+	return c.client.Do(req)
+}
+
+func (p *aliyun) listRegions(ctx context.Context, retrier guard.Retrier, c *client.Client) ([]string, error) {
 	unusableRegions := []string{
 		"cn-fuzhou",
 		"cn-nanjing",
 	}
 
-	log.Debug(ctx, "Listing available regions")
+	log.Debug(ctx, "Describing regions")
 	var r *client.DescribeRegionsResponse
-	err := retrier.Do(ctx, "describe regions", func(_ context.Context) error {
+	err := retrier.Do(ctx, "describe regions", func(context.Context) error {
 		var inErr error
-		r, inErr = c.DescribeRegionsWithOptions(&client.DescribeRegionsRequest{}, &dara.RuntimeOptions{
-			ConnectTimeout: new(int(guard.Timeout / time.Millisecond)),
-			ReadTimeout:    new(int(guard.Timeout / time.Millisecond)),
-		})
+		r, inErr = c.DescribeRegionsWithOptions(&client.DescribeRegionsRequest{}, p.environment().runtimeOptions)
 		if inErr != nil {
 			return fmt.Errorf("cannot describe regions: %w", inErr)
 		}
@@ -398,23 +438,25 @@ func (p *aliyun) Publish(ctx context.Context, flavor string, manifest *gardenlin
 	}
 
 	var imageID string
-	imageID, err = p.importImage(ctx, blob, image, arch, manifest.RequireUEFI)
+	var snapshots []string
+	imageID, snapshots, err = p.importImage(ctx, blob, image, arch, manifest.RequireUEFI)
 	if err != nil {
 		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot import image %s from blob %s: %w", image, blob, err))
 	}
 
-	err = p.deleteBlob(ctx, image+".qcow2", false)
+	err = p.deleteBlob(ctx, image+".qcow2")
 	if err != nil {
 		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot delete blob %s: %w", image, err))
 	}
 
 	ecsClients := p.environment().ecsClients
-	images := make(map[string]string, len(ecsClients))
+	outputImages := make([]aliyunPublishedImage, 0, len(ecsClients))
 	publishImages := concurrency.NewActivitySync(ctx)
 	for toRegion := range ecsClients {
 		publishImages.Go(func(ctx context.Context) (concurrency.ResultSyncFunc, error) {
 			ctx = log.WithValues(ctx, "region", toRegion)
 			localID := imageID
+			localSnapshots := snapshots
 			var inErr error
 
 			if toRegion == region {
@@ -430,7 +472,7 @@ func (p *aliyun) Publish(ctx context.Context, flavor string, manifest *gardenlin
 				}
 				ctx = log.WithValues(ctx, "imageID", localID)
 
-				inErr = p.waitForImage(ctx, localID, toRegion)
+				localSnapshots, inErr = p.waitForImage(ctx, localID, toRegion)
 				if inErr != nil {
 					return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot finalize image %s in region %s: %w", image, toRegion,
 						inErr))
@@ -445,7 +487,12 @@ func (p *aliyun) Publish(ctx context.Context, flavor string, manifest *gardenlin
 			resilience.CompleteOperation(ctx)
 
 			return func() error {
-				images[toRegion] = localID
+				outputImages = append(outputImages, aliyunPublishedImage{
+					Region:    toRegion,
+					ID:        localID,
+					Image:     image,
+					Snapshots: localSnapshots,
+				})
 
 				return nil
 			}, nil
@@ -455,16 +502,8 @@ func (p *aliyun) Publish(ctx context.Context, flavor string, manifest *gardenlin
 	if err != nil {
 		return nil, err
 	}
-	log.Info(ctx, "Images ready", "count", len(images))
+	log.Info(ctx, "Images ready", "count", len(outputImages))
 
-	outputImages := make([]aliyunPublishedImage, 0, len(images))
-	for region, imageID = range images {
-		outputImages = append(outputImages, aliyunPublishedImage{
-			Region: region,
-			ID:     imageID,
-			Image:  image,
-		})
-	}
 	return &aliyunPublishingOutput{
 		Images: outputImages,
 	}, nil
@@ -472,7 +511,7 @@ func (p *aliyun) Publish(ctx context.Context, flavor string, manifest *gardenlin
 
 func (p *aliyun) uploadBlob(ctx context.Context, source ObjectSource, key, image string) (string, error) {
 	ossKey := image + ".qcow2"
-	ctx = log.WithValues(ctx, "bucket", p.pubCfg.Bucket, "key", key, "ossKey", ossKey)
+	ctx = log.WithValues(ctx, "bucket", p.pubCfg.Bucket, "key", key, "blob", ossKey)
 
 	obj, err := getSeekableObject(ctx, source, key)
 	if err != nil {
@@ -495,8 +534,12 @@ func (p *aliyun) uploadBlob(ctx context.Context, source ObjectSource, key, image
 		}
 	}
 
+	resilience.UpdateOperation(ctx, func(s *aliyunOperationState) *aliyunOperationState {
+		s.Blob = ossKey
+		return s
+	})
 	log.Info(ctx, "Uploading blob")
-	err = p.environment().retrier.Do(ctx, "put object", func(ctx context.Context) error {
+	err = p.environment().uploadRetrier.Do(ctx, "put object", func(ctx context.Context) error {
 		inErr := func() error {
 			_, inInErr := obj.Seek(0, io.SeekStart)
 			if inInErr != nil {
@@ -521,10 +564,6 @@ func (p *aliyun) uploadBlob(ctx context.Context, source ObjectSource, key, image
 	if err != nil {
 		return "", err
 	}
-	resilience.UpdateOperation(ctx, func(s *aliyunOperationState) *aliyunOperationState {
-		s.Blob = ossKey
-		return s
-	})
 	log.Debug(ctx, "Blob uploaded")
 
 	err = obj.Close()
@@ -535,7 +574,7 @@ func (p *aliyun) uploadBlob(ctx context.Context, source ObjectSource, key, image
 	return ossKey, nil
 }
 
-func (p *aliyun) importImage(ctx context.Context, blob, image, arch string, requireUEFI bool) (string, error) {
+func (p *aliyun) importImage(ctx context.Context, blob, image, arch string, requireUEFI bool) (string, []string, error) {
 	ctx = log.WithValues(ctx, "blob", blob, "region", p.pubCfg.Region)
 
 	var bootMode *string
@@ -544,12 +583,14 @@ func (p *aliyun) importImage(ctx context.Context, blob, image, arch string, requ
 	}
 
 	log.Info(ctx, "Importing image")
+	clientToken := uuid.NewString()
 	var r *client.ImportImageResponse
-	err := p.environment().ecsRetrier.Do(ctx, "import image", func(_ context.Context) error {
+	err := p.environment().retrier.Do(ctx, "import image", func(context.Context) error {
 		var inErr error
 		r, inErr = p.environment().ecsClients[p.pubCfg.Region].ImportImageWithOptions(&client.ImportImageRequest{
 			Architecture: &arch,
 			BootMode:     bootMode,
+			ClientToken:  &clientToken,
 			DiskDeviceMapping: []*client.ImportImageRequestDiskDeviceMapping{
 				{
 					DiskImageSize: new(int32(20)),
@@ -563,10 +604,7 @@ func (p *aliyun) importImage(ctx context.Context, blob, image, arch string, requ
 			},
 			ImageName: &image,
 			RegionId:  &p.pubCfg.Region,
-		}, &dara.RuntimeOptions{
-			ConnectTimeout: new(int(guard.Timeout / time.Millisecond)),
-			ReadTimeout:    new(int(guard.Timeout / time.Millisecond)),
-		})
+		}, p.environment().runtimeOptions)
 		if inErr != nil {
 			return fmt.Errorf("cannot import image: %w", inErr)
 		}
@@ -574,35 +612,45 @@ func (p *aliyun) importImage(ctx context.Context, blob, image, arch string, requ
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if r.Body == nil {
-		return "", errors.New("cannot import image: missing body")
+		return "", nil, errors.New("cannot import image: missing body")
 	}
 	if r.Body.ImageId == nil {
-		return "", errors.New("cannot import image: missing image ID")
+		return "", nil, errors.New("cannot import image: missing image ID")
+	}
+	if r.Body.TaskId == nil {
+		return "", nil, errors.New("cannot import image: missing import task ID")
 	}
 	imageID := *r.Body.ImageId
+	importTaskID := *r.Body.TaskId
 	resilience.UpdateOperation(ctx, func(s *aliyunOperationState) *aliyunOperationState {
 		s.ID = imageID
+		s.ImportTask = importTaskID
 		return s
 	})
-	ctx = log.WithValues(ctx, "imageID", imageID)
+	ctx = log.WithValues(ctx, "imageID", imageID, "importTaskID", importTaskID)
 
-	err = p.waitForImage(ctx, imageID, p.pubCfg.Region)
+	var snapshots []string
+	snapshots, err = p.waitForImage(ctx, imageID, p.pubCfg.Region)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
+	resilience.UpdateOperation(ctx, func(s *aliyunOperationState) *aliyunOperationState {
+		s.ImportTask = ""
+		return s
+	})
 	log.Debug(ctx, "Image ready")
 
-	return imageID, nil
+	return imageID, snapshots, nil
 }
 
-func (p *aliyun) deleteBlob(ctx context.Context, blob string, _ bool) error {
+func (p *aliyun) deleteBlob(ctx context.Context, blob string) error {
 	ctx = log.WithValues(ctx, "bucket", p.pubCfg.Bucket, "blob", blob)
 
 	log.Info(ctx, "Deleting blob")
-	err := p.environment().retrier.Do(ctx, "delete object", func(ctx context.Context) error {
+	err := p.environment().storageRetrier.Do(ctx, "delete object", func(ctx context.Context) error {
 		_, inErr := p.environment().ossClient.DeleteObject(ctx, &oss.DeleteObjectRequest{
 			Bucket: &p.pubCfg.Bucket,
 			Key:    &blob,
@@ -626,18 +674,17 @@ func (p *aliyun) deleteBlob(ctx context.Context, blob string, _ bool) error {
 
 func (p *aliyun) copyImage(ctx context.Context, image, imageID, region, toRegion string) (string, error) {
 	log.Info(ctx, "Copying image")
+	clientToken := uuid.NewString()
 	var r *client.CopyImageResponse
-	err := p.environment().ecsRetrier.Do(ctx, "copy image", func(_ context.Context) error {
+	err := p.environment().retrier.Do(ctx, "copy image", func(context.Context) error {
 		var inErr error
 		r, inErr = p.environment().ecsClients[region].CopyImageWithOptions(&client.CopyImageRequest{
+			ClientToken:          &clientToken,
 			DestinationImageName: &image,
 			DestinationRegionId:  &toRegion,
 			ImageId:              &imageID,
 			RegionId:             &region,
-		}, &dara.RuntimeOptions{
-			ConnectTimeout: new(int(guard.Timeout / time.Millisecond)),
-			ReadTimeout:    new(int(guard.Timeout / time.Millisecond)),
-		})
+		}, p.environment().runtimeOptions)
 		if inErr != nil {
 			return fmt.Errorf("cannot copy image: %w", inErr)
 		}
@@ -662,49 +709,35 @@ func (p *aliyun) copyImage(ctx context.Context, image, imageID, region, toRegion
 	return toImageID, nil
 }
 
-func (p *aliyun) waitForImage(ctx context.Context, imageID, region string) error {
-	return p.environment().imageRetrier.Do(ctx, "wait for image", func(ctx context.Context) error {
+func (p *aliyun) waitForImage(ctx context.Context, imageID, region string) ([]string, error) {
+	var snapshots []string
+	log.Debug(ctx, "Describing images")
+	err := p.environment().imageRetrier.Do(ctx, "wait for image", func(ctx context.Context) error {
 		var status string
 		for status != "Available" {
-			var r *client.DescribeImagesResponse
-			err := p.environment().ecsRetrier.Do(ctx, "describe images", func(_ context.Context) error {
-				var inErr error
-				r, inErr = p.environment().ecsClients[region].DescribeImagesWithOptions(&client.DescribeImagesRequest{
-					ImageId:  &imageID,
-					RegionId: &region,
-					Status:   new("Creating,Waiting,Available,UnAvailable,CreateFailed,Deprecated"),
-				}, &dara.RuntimeOptions{
-					ConnectTimeout: new(int(guard.Timeout / time.Millisecond)),
-					ReadTimeout:    new(int(guard.Timeout / time.Millisecond)),
-				})
-				if inErr != nil {
-					return fmt.Errorf("cannot describe image: %w", inErr)
-				}
-
-				return nil
-			})
-			if err != nil {
-				return err
+			image, inErr := p.describeImage(ctx, imageID, region)
+			if inErr != nil {
+				return fmt.Errorf("cannot describe image: %w", inErr)
 			}
-			if r.Body == nil {
-				return errors.New("cannot describe image: missing body")
-			}
-			if r.Body.Images == nil || len(r.Body.Images.Image) > 1 {
-				return errors.New("cannot describe image: missing images")
-			}
-			if len(r.Body.Images.Image) == 1 {
-				if r.Body.Images.Image[0] == nil {
-					return errors.New("cannot describe image: missing image")
-				}
-				if r.Body.Images.Image[0].Status == nil {
+			if image != nil {
+				if image.Status == nil {
 					return errors.New("cannot describe image: missing status")
 				}
-				status = *r.Body.Images.Image[0].Status
+				status = *image.Status
+
+				imageSnapshots := p.imageSnapshots(image)
+				if !slices.Equal(imageSnapshots, snapshots) {
+					snapshots = imageSnapshots
+					resilience.UpdateOperation(ctx, func(s *aliyunOperationState) *aliyunOperationState {
+						s.Snapshots = imageSnapshots
+						return s
+					})
+				}
 			}
 
 			if status != "Available" {
 				if status != "" && status != "Creating" && status != "Waiting" {
-					return fmt.Errorf("image has status %s", status)
+					return fmt.Errorf("invalid image status: expected Creating, Waiting or Available, got %q", status)
 				}
 
 				select {
@@ -718,41 +751,89 @@ func (p *aliyun) waitForImage(ctx context.Context, imageID, region string) error
 
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+
+	return snapshots, nil
+}
+
+func (p *aliyun) describeImage(ctx context.Context, imageID, region string) (*client.DescribeImagesResponseBodyImagesImage, error) {
+	var r *client.DescribeImagesResponse
+	err := p.environment().retrier.Do(ctx, "describe images", func(context.Context) error {
+		var inErr error
+		r, inErr = p.environment().ecsClients[region].DescribeImagesWithOptions(&client.DescribeImagesRequest{
+			ImageId:  &imageID,
+			RegionId: &region,
+			Status:   new("Creating,Waiting,Available,UnAvailable,CreateFailed,Deprecated"),
+		}, p.environment().runtimeOptions)
+		if inErr != nil {
+			return inErr
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if r.Body == nil {
+		return nil, errors.New("missing body")
+	}
+	if r.Body.Images == nil || len(r.Body.Images.Image) > 1 {
+		return nil, errors.New("missing images")
+	}
+	if len(r.Body.Images.Image) == 0 {
+		return nil, nil
+	}
+	if r.Body.Images.Image[0] == nil {
+		return nil, errors.New("missing image")
+	}
+
+	return r.Body.Images.Image[0], nil
+}
+
+func (*aliyun) imageSnapshots(image *client.DescribeImagesResponseBodyImagesImage) []string {
+	if image.DiskDeviceMappings == nil {
+		return nil
+	}
+
+	snapshots := make([]string, 0, len(image.DiskDeviceMappings.DiskDeviceMapping))
+	for _, mapping := range image.DiskDeviceMappings.DiskDeviceMapping {
+		if mapping != nil && mapping.SnapshotId != nil && *mapping.SnapshotId != "" {
+			snapshots = append(snapshots, *mapping.SnapshotId)
+		}
+	}
+
+	return snapshots
 }
 
 func (p *aliyun) makePublic(ctx context.Context, imageID, region string, public, steamroll bool) error {
-	if public {
-		log.Debug(ctx, "Adding share permission to image")
-	} else {
-		log.Debug(ctx, "Removing share permission from image")
-	}
-	err := p.environment().ecsRetrier.Do(ctx, "modify image share permission", func(_ context.Context) error {
+	ctx = log.WithValues(ctx, "public", public)
+	log.Debug(ctx, "Modifying image share permission")
+	err := p.environment().retrier.Do(ctx, "modify image share permission", func(context.Context) error {
 		_, inErr := p.environment().ecsClients[region].ModifyImageSharePermissionWithOptions(&client.ModifyImageSharePermissionRequest{
 			ImageId:  &imageID,
 			IsPublic: &public,
 			RegionId: &region,
-		}, &dara.RuntimeOptions{
-			ConnectTimeout: new(int(guard.Timeout / time.Millisecond)),
-			ReadTimeout:    new(int(guard.Timeout / time.Millisecond)),
-		})
+		}, p.environment().runtimeOptions)
 		if inErr != nil {
+			code := p.errorCode(inErr)
+			if (public && code == "Image.Public") || (!public && code == "Image.NotPublic") {
+				return nil
+			}
+
+			sdkErr, ok := errors.AsType[*tea.SDKError](inErr)
+			if steamroll && ok && sdkErr.StatusCode != nil && *sdkErr.StatusCode == http.StatusNotFound {
+				log.Debug(ctx, "Image not found but the steamroller keeps going")
+				return nil
+			}
+
 			return fmt.Errorf("cannot modify share permission: %w", inErr)
 		}
 
 		return nil
 	})
 	if err != nil {
-		sdkErr, ok := errors.AsType[*tea.SDKError](err)
-		if steamroll && ok {
-			if sdkErr.StatusCode != nil && *sdkErr.StatusCode == http.StatusNotFound {
-				log.Debug(ctx, "Image not found but the steamroller keeps going")
-				return nil
-			}
-			if sdkErr.Code != nil && *sdkErr.Code == "Image.NotPublic" {
-				log.Debug(ctx, "Image not public but the steamroller keeps going")
-				return nil
-			}
-		}
 		return err
 	}
 	resilience.UpdateOperation(ctx, func(s *aliyunOperationState) *aliyunOperationState {
@@ -825,7 +906,7 @@ func (p *aliyun) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest, 
 		removeImages.Go(func(ctx context.Context) error {
 			ctx = log.WithValues(ctx, "imageID", img.ID, "region", img.Region)
 
-			inErr := p.unpublishAndDeleteImage(ctx, img.ID, img.Region, steamroll)
+			inErr := p.unpublishAndDeleteImage(ctx, img, steamroll)
 			if inErr != nil {
 				return fmt.Errorf("cannot delete image ID %s in region %s: %w", img.ID, img.Region, inErr)
 			}
@@ -836,85 +917,146 @@ func (p *aliyun) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest, 
 	return removeImages.Wait()
 }
 
-func (p *aliyun) unpublishAndDeleteImage(ctx context.Context, imageID, region string, steamroll bool) error {
-	log.Debug(ctx, "Getting image status")
-	var r *client.DescribeImagesResponse
-	err := p.environment().ecsRetrier.Do(ctx, "describe images", func(_ context.Context) error {
-		var inErr error
-		r, inErr = p.environment().ecsClients[region].DescribeImagesWithOptions(&client.DescribeImagesRequest{
-			ImageId:  &imageID,
-			RegionId: &region,
-		}, &dara.RuntimeOptions{
-			ConnectTimeout: new(int(guard.Timeout / time.Millisecond)),
-			ReadTimeout:    new(int(guard.Timeout / time.Millisecond)),
-		})
-		if inErr != nil {
-			return fmt.Errorf("cannot describe image: %w", inErr)
-		}
-
-		return nil
-	})
+func (p *aliyun) unpublishAndDeleteImage(ctx context.Context, img aliyunPublishedImage, steamroll bool) error {
+	log.Debug(ctx, "Describing images")
+	image, err := p.describeImage(ctx, img.ID, img.Region)
 	if err != nil {
-		return err
+		return fmt.Errorf("cannot describe image: %w", err)
 	}
-	if r.Body == nil {
-		return errors.New("cannot describe image: missing body")
-	}
-	if r.Body.Images == nil || r.Body.Images.Image == nil || len(r.Body.Images.Image) > 1 {
-		return errors.New("cannot describe image: missing images")
-	}
-	if len(r.Body.Images.Image) != 1 {
+	if image == nil {
 		if steamroll {
 			log.Debug(ctx, "Image not found but the steamroller keeps going")
+			err = p.deleteSnapshots(ctx, img.Snapshots, img.Region)
+			if err != nil {
+				return fmt.Errorf("cannot delete snapshots: %w", err)
+			}
+
 			return nil
 		}
-		return errors.New("cannot describe image: image not found")
+
+		return errors.New("missing image")
 	}
-	if r.Body.Images.Image[0] == nil {
-		return errors.New("cannot describe image: missing image")
-	}
-	if r.Body.Images.Image[0].IsPublic == nil {
+	if image.IsPublic == nil {
 		return errors.New("cannot describe image: missing status")
 	}
-	isPublic := *r.Body.Images.Image[0].IsPublic
-
-	if isPublic {
-		err = p.makePublic(ctx, imageID, region, false, steamroll)
-		if err != nil {
-			return fmt.Errorf("cannot make image not public: %w", err)
-		}
-	} else if !steamroll {
+	if !*image.IsPublic && !steamroll {
 		return errors.New("image not public")
 	}
 
-	err = p.deleteImage(ctx, imageID, region, steamroll)
+	err = p.makePublic(ctx, img.ID, img.Region, false, steamroll)
+	if err != nil {
+		return fmt.Errorf("cannot make image not public: %w", err)
+	}
+
+	err = p.deleteImage(ctx, img.ID, img.Region)
 	if err != nil {
 		return fmt.Errorf("cannot delete image: %w", err)
 	}
 
+	err = p.deleteSnapshots(ctx, img.Snapshots, img.Region)
+	if err != nil {
+		return fmt.Errorf("cannot delete snapshots: %w", err)
+	}
+
 	return nil
 }
 
-func (p *aliyun) deleteImage(ctx context.Context, imageID, region string, _ bool) error {
+type aliyunBlockedDeleteError struct{}
+
+func (*aliyunBlockedDeleteError) Error() string {
+	return "image deletion blocked"
+}
+
+type aliyunBlockedDeleteAwarePolicy struct {
+	policy guard.RetryPolicy
+}
+
+func (p aliyunBlockedDeleteAwarePolicy) Begin() guard.RetryDecider {
+	return &aliyunBlockedDeleteAwareDecider{
+		decider: p.policy.Begin(),
+	}
+}
+
+type aliyunBlockedDeleteAwareDecider struct {
+	decider guard.RetryDecider
+}
+
+func (d *aliyunBlockedDeleteAwareDecider) NextRetry(err error) (time.Duration, bool) {
+	_, ok := errors.AsType[*aliyunBlockedDeleteError](err)
+	if ok {
+		return guard.RetryBaseDelay, true
+	}
+
+	return d.decider.NextRetry(err)
+}
+
+func (p *aliyun) deleteImage(ctx context.Context, imageID, region string) error {
 	log.Info(ctx, "Deleting image")
-	err := p.environment().ecsRetrier.Do(ctx, "delete image", func(_ context.Context) error {
+	return p.environment().deleteImageRetrier.Do(ctx, "delete image", func(context.Context) error {
 		_, inErr := p.environment().ecsClients[region].DeleteImageWithOptions(&client.DeleteImageRequest{
 			ImageId:  &imageID,
 			RegionId: &region,
-		}, &dara.RuntimeOptions{
-			ConnectTimeout: new(int(guard.Timeout / time.Millisecond)),
-			ReadTimeout:    new(int(guard.Timeout / time.Millisecond)),
-		})
+		}, p.environment().runtimeOptions)
 		if inErr != nil {
-			sdkErr, ok := errors.AsType[*tea.SDKError](inErr)
-			if ok && sdkErr.Code != nil && *sdkErr.Code == "OperationDenied.ImageCopying" {
-				cancelErr := p.cancelCopyImage(ctx, imageID, region)
-				if cancelErr != nil {
-					return fmt.Errorf("cannot delete image: %w", errors.Join(inErr, cancelErr))
-				}
+			if p.errorCode(inErr) != "OperationDenied.ImageCopying" {
+				return fmt.Errorf("cannot delete image: %w", inErr)
 			}
 
-			return fmt.Errorf("cannot delete image: %w", inErr)
+			cancelErr := p.cancelCopyImage(ctx, imageID, region)
+			if cancelErr != nil {
+				return fmt.Errorf("cannot delete image: %w", errors.Join(inErr, cancelErr))
+			}
+
+			return &aliyunBlockedDeleteError{}
+		}
+
+		return nil
+	})
+}
+
+func (*aliyun) errorCode(err error) string {
+	sdkErr, ok := errors.AsType[*tea.SDKError](err)
+	if !ok || sdkErr.Code == nil {
+		return ""
+	}
+
+	return *sdkErr.Code
+}
+
+func (p *aliyun) cancelCopyImage(ctx context.Context, imageID, region string) error {
+	log.Debug(ctx, "Cancelling image copy")
+	_, err := p.environment().ecsClients[region].CancelCopyImageWithOptions(&client.CancelCopyImageRequest{
+		ImageId:  &imageID,
+		RegionId: &region,
+	}, p.environment().runtimeOptions)
+	if err != nil {
+		switch p.errorCode(err) {
+		case "InvalidImageId.NotFound", "IncorrectImageStatus":
+			return nil
+		}
+
+		return fmt.Errorf("cannot cancel image copy: %w", err)
+	}
+
+	return nil
+}
+
+func (p *aliyun) cancelImportTask(ctx context.Context, importTaskID, region string) error {
+	ctx = log.WithValues(ctx, "importTaskID", importTaskID)
+
+	log.Debug(ctx, "Cancelling task")
+	err := p.environment().retrier.Do(ctx, "cancel task", func(context.Context) error {
+		_, inErr := p.environment().ecsClients[region].CancelTaskWithOptions(&client.CancelTaskRequest{
+			RegionId: &region,
+			TaskId:   &importTaskID,
+		}, p.environment().runtimeOptions)
+		if inErr != nil {
+			switch p.errorCode(inErr) {
+			case "InvalidTaskId.NotFound", "InvalidTaskId.IncorrectTaskStatus":
+				return nil
+			}
+
+			return fmt.Errorf("cannot cancel task: %w", inErr)
 		}
 
 		return nil
@@ -926,24 +1068,29 @@ func (p *aliyun) deleteImage(ctx context.Context, imageID, region string, _ bool
 	return nil
 }
 
-func (p *aliyun) cancelCopyImage(ctx context.Context, imageID, region string) error {
-	log.Debug(ctx, "Cancelling image copy")
-	err := p.environment().ecsRetrier.Do(ctx, "cancel copy image", func(_ context.Context) error {
-		_, inErr := p.environment().ecsClients[region].CancelCopyImageWithOptions(&client.CancelCopyImageRequest{
-			ImageId:  &imageID,
-			RegionId: &region,
-		}, &dara.RuntimeOptions{
-			ConnectTimeout: new(int(guard.Timeout / time.Millisecond)),
-			ReadTimeout:    new(int(guard.Timeout / time.Millisecond)),
-		})
-		if inErr != nil {
-			return fmt.Errorf("cannot cancel copy: %w", inErr)
-		}
+func (p *aliyun) deleteSnapshots(ctx context.Context, snapshots []string, region string) error {
+	for _, snapshot := range slices.Compact(slices.Sorted(slices.Values(snapshots))) {
+		snapshotCtx := log.WithValues(ctx, "snapshot", snapshot)
 
-		return nil
-	})
-	if err != nil {
-		return err
+		log.Info(snapshotCtx, "Deleting snapshot")
+		err := p.environment().retrier.Do(snapshotCtx, "delete snapshot", func(context.Context) error {
+			_, inErr := p.environment().ecsClients[region].DeleteSnapshotWithOptions(&client.DeleteSnapshotRequest{
+				SnapshotId: &snapshot,
+				Force:      new(true),
+			}, p.environment().runtimeOptions)
+			if inErr != nil {
+				if p.errorCode(inErr) == "InvalidSnapshotId.NotFound" {
+					return nil
+				}
+
+				return fmt.Errorf("cannot delete snapshot %s: %w", snapshot, inErr)
+			}
+
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -975,9 +1122,9 @@ func (p *aliyun) Rollback(ctx context.Context, operations map[string]resilience.
 
 		if state.Blob != "" {
 			rollbackTasks.Go(func(ctx context.Context) error {
-				ctx = log.WithValues(ctx, "region", state.Region, "blob", state.Blob)
+				ctx = log.WithValues(ctx, "region", state.Region)
 
-				inErr := p.deleteBlob(ctx, state.Blob, true)
+				inErr := p.deleteBlob(ctx, state.Blob)
 				if inErr != nil {
 					return fmt.Errorf("cannot delete blob %s: %w", state.Blob, inErr)
 				}
@@ -994,16 +1141,41 @@ func (p *aliyun) Rollback(ctx context.Context, operations map[string]resilience.
 					return fmt.Errorf("image ID %s in unknown region %s", state.ID, state.Region)
 				}
 
+				log.Debug(ctx, "Describing images")
+				image, inErr := p.describeImage(ctx, state.ID, state.Region)
+				if inErr != nil {
+					return fmt.Errorf("cannot describe image ID %s in region %s: %w", state.ID, state.Region, inErr)
+				}
+
+				snapshots := state.Snapshots
+				if image != nil {
+					snapshots = slices.Concat(state.Snapshots, p.imageSnapshots(image))
+				}
+
+				if state.ImportTask != "" {
+					inErr = p.cancelImportTask(ctx, state.ImportTask, state.Region)
+					if inErr != nil {
+						return fmt.Errorf("cannot cancel import task %s in region %s: %w", state.ImportTask, state.Region, inErr)
+					}
+				}
+
 				if state.Public {
-					inErr := p.makePublic(ctx, state.ID, state.Region, false, true)
+					inErr = p.makePublic(ctx, state.ID, state.Region, false, true)
 					if inErr != nil {
 						return fmt.Errorf("cannot make image ID %s in region %s not public: %w", state.ID, state.Region, inErr)
 					}
 				}
 
-				inErr := p.deleteImage(ctx, state.ID, state.Region, true)
+				inErr = p.deleteImage(ctx, state.ID, state.Region)
 				if inErr != nil {
 					return fmt.Errorf("cannot delete image ID %s in region %s: %w", state.ID, state.Region, inErr)
+				}
+
+				if len(snapshots) > 0 {
+					inErr = p.deleteSnapshots(ctx, snapshots, state.Region)
+					if inErr != nil {
+						return fmt.Errorf("cannot delete snapshots of image ID %s in region %s: %w", state.ID, state.Region, inErr)
+					}
 				}
 
 				return nil
@@ -1014,6 +1186,10 @@ func (p *aliyun) Rollback(ctx context.Context, operations map[string]resilience.
 }
 
 func (p *aliyun) Configure(rawCfg map[string]any) error {
+	if p.invalidDebug {
+		return errors.New("invalid DEBUG")
+	}
+
 	err := parseConfig(rawCfg, &p.pubCfg)
 	if err != nil {
 		return err
@@ -1037,11 +1213,16 @@ func (p *aliyun) Configure(rawCfg map[string]any) error {
 	}
 
 	environment := p.environment()
-	environment.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+	environment.runtimeOptions = &dara.RuntimeOptions{}
+	environment.retrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
+	environment.storageRetrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
 		return int(environment.credsGen.Load())
 	}), guard.DelegatingTimeoutPolicy{})
-	environment.ecsRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
+	environment.uploadRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
 	environment.imageRetrier = guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.NewCustomTimeoutPolicy(aliyunImageWaitTimeout))
+	environment.deleteImageRetrier = guard.NewRetrier(aliyunBlockedDeleteAwarePolicy{
+		policy: guard.CountingRetryPolicy{},
+	}, guard.DelegatingTimeoutPolicy{})
 
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
 	if err != nil {

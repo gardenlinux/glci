@@ -1,16 +1,20 @@
 package credsprovider
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/hashicorp/go-retryablehttp"
 	"github.com/hashicorp/vault/api"
 	"github.com/hashicorp/vault/api/auth/approle"
 	"github.com/wandb/parallel"
@@ -29,6 +33,7 @@ func init() {
 		return &vault{
 			base:            b,
 			retrier:         guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.DelegatingTimeoutPolicy{}),
+			readRetrier:     guard.NewRetrier(guard.TransientRetryPolicy{}, guard.DelegatingTimeoutPolicy{}),
 			conflictRetrier: guard.NewRetrier(guard.NewConflictAwarePolicy(guard.DelegatingRetryPolicy{}), guard.DelegatingTimeoutPolicy{}),
 			revokeRetrier:   guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.NewCustomTimeoutPolicy(time.Second*7)),
 			activeCreds:     make(map[CredsID]*vaultCreds),
@@ -48,9 +53,10 @@ type vault struct {
 	vaultSecret     *api.Secret
 	vaultWatcher    *api.LifetimeWatcher
 	retrier         guard.Retrier
+	readRetrier     guard.Retrier
 	conflictRetrier guard.Retrier
 	revokeRetrier   guard.Retrier
-	maintainExec    parallel.ErrGroupExecutor
+	maintainExec    parallel.Executor
 
 	loginMtx        sync.Mutex
 	loginGeneration uint64
@@ -112,13 +118,33 @@ func (p *vault) Configure(rawCfg map[string]any) error {
 		return err
 	}
 
+	return nil
+}
+
+func (*vault) Configurables() []module.Configurable {
+	return nil
+}
+
+func (p *vault) Start(ctx context.Context) error {
+	ctx = log.WithValues(ctx, "credsSource", p.Type())
+
 	c := api.DefaultConfig()
 	c.Address = p.credsCfg.Server
-	c.MaxRetries = guard.Retries
 	c.MinRetryWait = guard.RetryBaseDelay
 	c.MaxRetryWait = guard.RetryMaxDelay
-	c.Timeout = guard.Timeout
+	c.MaxRetries = guard.Retries
+	c.Timeout = 0
+	c.Backoff = retryablehttp.DefaultBackoff
 
+	t, ok := c.HttpClient.Transport.(*http.Transport)
+	if !ok {
+		return errors.New("unexpected default transport type")
+	}
+	t.DialContext = guard.TimeoutDialContext
+	t.TLSHandshakeTimeout = guard.Timeout
+	t.ResponseHeaderTimeout = guard.Timeout
+
+	var err error
 	p.vaultClient, err = api.NewClient(c)
 	if err != nil {
 		return fmt.Errorf("cannot create client: %w", err)
@@ -128,38 +154,26 @@ func (p *vault) Configure(rawCfg map[string]any) error {
 		p.vaultClient.SetNamespace(p.credsCfg.Namespace)
 	}
 
-	return nil
-}
-
-func (*vault) Configurables() []module.Configurable {
-	return nil
-}
-
-func (p *vault) Start(ctx context.Context) error {
-	err := p.reestablishVault(ctx)
+	err = p.reestablishVault(ctx)
 	if err != nil {
 		return err
 	}
 
-	p.maintainExec = parallel.ErrGroup(parallel.Limited(ctx, 1))
-	p.maintainExec.Go(func(ctx context.Context) error {
+	p.maintainExec = parallel.Limited(ctx, 1)
+	p.maintainExec.Go(func(ctx context.Context) {
 		inErr := p.maintain(ctx)
 		if inErr != nil {
 			if ctx.Err() != nil {
 				p.err = &contextDoneError{}
 				close(p.errCh)
 
-				return nil //nolint:nilerr // Context cancellation is benign and surfaced via p.err.
+				return
 			}
 
-			log.Error(ctx, inErr)
+			log.Error(ctx, fmt.Errorf("cannot maintain credentials, new credential requests will fail: %w", inErr))
 			p.err = inErr
 			close(p.errCh)
-
-			return fmt.Errorf("error encountered while renewing credentials: %w", inErr)
 		}
-
-		return nil
 	})
 
 	return nil
@@ -190,16 +204,23 @@ func (p *vault) maintain(ctx context.Context) error {
 }
 
 func (p *vault) maintainVault(ctx context.Context) (bool, error) {
-	var err error
-	p.vaultWatcher, err = p.vaultClient.NewLifetimeWatcher(&api.LifetimeWatcherInput{
-		Secret: p.vaultSecret,
-	})
-	if err != nil {
-		return false, fmt.Errorf("cannot set up token renewal: %w", err)
-	}
+	var doneCh <-chan error
+	var renewCh <-chan *api.RenewOutput
+	if p.vaultSecret.Auth.LeaseDuration > 0 {
+		var err error
+		p.vaultWatcher, err = p.vaultClient.NewLifetimeWatcher(&api.LifetimeWatcherInput{
+			Secret: p.vaultSecret,
+		})
+		if err != nil {
+			return false, fmt.Errorf("cannot set up token renewal: %w", err)
+		}
 
-	go p.vaultWatcher.Start()
-	defer p.vaultWatcher.Stop()
+		go p.vaultWatcher.Start()
+		defer p.vaultWatcher.Stop()
+
+		doneCh = p.vaultWatcher.DoneCh()
+		renewCh = p.vaultWatcher.RenewCh()
+	}
 
 	for {
 		select {
@@ -209,35 +230,35 @@ func (p *vault) maintainVault(ctx context.Context) (bool, error) {
 		case <-p.closeCh:
 			return false, nil
 
-		case err = <-p.vaultWatcher.DoneCh():
-			if err != nil {
-				if errors.Is(err, api.ErrLifetimeWatcherNotRenewable) {
-					continue
+		case err := <-doneCh:
+			if !p.ownToken {
+				if err != nil {
+					return false, fmt.Errorf("cannot renew token: %w", err)
 				}
 
-				log.Error(ctx, fmt.Errorf("cannot renew Vault credentials: %w", err))
+				return false, errors.New("cannot renew token: token is about to expire")
 			}
 
-			if !p.ownToken {
-				continue
+			if err != nil {
+				log.Debug(ctx, "Token renewal failed", "error", err)
 			}
 
 			return true, nil
 
-		case <-p.vaultWatcher.RenewCh():
-			log.Info(ctx, "Vault credentials renewed")
+		case <-renewCh:
+			log.Info(ctx, "Credentials renewed")
 
 		case event := <-p.events:
 			if event.secret != nil {
-				log.Debug(ctx, "Vault secret renewed", "vaultKey", event.key)
+				log.Debug(ctx, "Secret renewed", "vaultKey", event.key)
 				continue
 			}
 
 			if event.err != nil {
-				log.Error(ctx, fmt.Errorf("cannot renew Vault secret %s: %w", event.key, event.err))
+				log.Debug(ctx, "Secret renewal failed", "vaultKey", event.key, "error", event.err)
 			}
 
-			err = p.processWatchEvent(ctx, event)
+			err := p.processWatchEvent(ctx, event)
 			if err != nil {
 				return false, err
 			}
@@ -389,7 +410,7 @@ func (p *vault) reestablishVault(ctx context.Context) error {
 }
 
 func (p *vault) login(ctx context.Context) error {
-	log.Info(ctx, "Logging in to Vault")
+	log.Info(ctx, "Logging in")
 
 	switch {
 	case p.credsCfg.Token != "":
@@ -480,6 +501,7 @@ func (p *vault) login(ctx context.Context) error {
 func (p *vault) loginWithToken(ctx context.Context, token string) error {
 	p.vaultClient.SetToken(token)
 
+	log.Debug(ctx, "Looking up token")
 	err := p.retrier.Do(ctx, "look up token", func(ctx context.Context) error {
 		var inErr error
 		p.vaultSecret, inErr = p.vaultClient.Auth().Token().LookupSelfWithContext(ctx)
@@ -497,10 +519,6 @@ func (p *vault) loginWithToken(ctx context.Context, token string) error {
 	renewable, err = p.vaultSecret.TokenIsRenewable()
 	if err != nil {
 		return fmt.Errorf("cannot determine whether token is renewable: %w", err)
-	}
-
-	if !renewable {
-		return nil
 	}
 
 	var ttl time.Duration
@@ -578,6 +596,8 @@ func (p *vault) deliverCreds(ctx context.Context, id CredsID, reactivate func(ct
 }
 
 func (p *vault) Stop(ctx context.Context) error {
+	ctx = log.WithValues(ctx, "credsSource", p.Type())
+
 	p.closeMtx.Lock()
 	defer p.closeMtx.Unlock()
 
@@ -587,9 +607,8 @@ func (p *vault) Stop(ctx context.Context) error {
 	close(p.closeCh)
 	p.closed = true
 
-	var err error
 	if p.maintainExec != nil {
-		err = p.maintainExec.Wait()
+		p.maintainExec.Wait()
 	}
 
 	var ownToken bool
@@ -614,15 +633,11 @@ func (p *vault) Stop(ctx context.Context) error {
 		time.Sleep(time.Second * 3)
 	}
 
-	if err != nil {
-		return err
-	}
-
 	return nil
 }
 
 func (p *vault) revokeVault(ctx context.Context, client *api.Client) {
-	log.Debug(ctx, "Revoking Vault secret")
+	log.Debug(ctx, "Revoking token")
 
 	_ = p.revokeRetrier.Do(context.WithoutCancel(ctx), "revoke token", func(ctx context.Context) error {
 		return client.Auth().Token().RevokeSelfWithContext(ctx, "")
@@ -639,7 +654,7 @@ func (p *vault) AcquireCreds(ctx context.Context, id CredsID, apply ApplyCredsFu
 		return err
 	}
 
-	ctx = log.WithValues(ctx, "creds", id.Type+"/"+id.Config+"/"+id.Qualifier+"/"+id.Role)
+	ctx = log.WithValues(ctx, "credsSource", p.Type(), "creds", id.Type+"/"+id.Config+"/"+id.Qualifier+"/"+id.Role)
 
 	keys := p.secretKeys(id)
 	if len(keys) == 0 {
@@ -851,12 +866,32 @@ func (p *vault) activateSecret(ctx context.Context, key string, id CredsID) erro
 }
 
 func (p *vault) readSecret(ctx context.Context, key string) (*api.Secret, *api.LifetimeWatcher, error) {
-	log.Debug(ctx, "Reading Vault secret")
+	log.Debug(ctx, "Reading secret")
 
 	var secret *api.Secret
-	err := p.retrier.Do(ctx, "read secret", func(ctx context.Context) error {
-		var inErr error
-		secret, inErr = p.vaultClient.Logical().ReadWithContext(ctx, key)
+	err := p.readRetrier.Do(ctx, "read secret", func(ctx context.Context) error {
+		resp, inErr := p.vaultClient.Logical().ReadRawWithContext(ctx, key)
+		if resp != nil {
+			defer func() {
+				_ = resp.Body.Close()
+			}()
+
+			var rawSecret []byte
+			var readErr error
+			rawSecret, readErr = io.ReadAll(resp.Body)
+			if readErr != nil {
+				return guard.NewTransientError(fmt.Errorf("cannot read secret: %w", readErr))
+			}
+
+			closeErr := resp.Body.Close()
+			if closeErr != nil {
+				return fmt.Errorf("cannot close secret: %w", closeErr)
+			}
+
+			resp.Body = io.NopCloser(bytes.NewReader(rawSecret))
+		}
+
+		secret, inErr = p.vaultClient.Logical().ParseRawResponseAndCloseBody(resp, inErr)
 		if inErr != nil {
 			return fmt.Errorf("cannot get secret: %w", inErr)
 		}
@@ -939,6 +974,8 @@ func (p *vault) assembleCredsData(keys []string) (map[string]any, error) {
 }
 
 func (p *vault) ReleaseCreds(ctx context.Context, id CredsID) {
+	ctx = log.WithValues(ctx, "credsSource", p.Type())
+
 	err := p.ensureNoError()
 	if err != nil {
 		return
@@ -1027,7 +1064,9 @@ func (p *vault) deactivateSecret(key string, secret *vaultSecret) {
 }
 
 func (p *vault) revokeSecret(ctx context.Context, leaseID string) {
-	log.Debug(ctx, "Revoking Vault secret", "leaseID", leaseID)
+	ctx = log.WithValues(ctx, "leaseID", leaseID)
+
+	log.Debug(ctx, "Revoking lease")
 
 	_ = p.revokeRetrier.Do(context.WithoutCancel(ctx), "revoke secret", func(ctx context.Context) error {
 		return p.vaultClient.Sys().RevokeWithContext(ctx, leaseID)

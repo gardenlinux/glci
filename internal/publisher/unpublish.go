@@ -17,8 +17,13 @@ import (
 func (p *Publisher) Unpublish(ctx context.Context, version, commit string, steamroll bool) error {
 	ctx = log.WithValues(ctx, "op", "unpublish", "version", version, "commit", commit)
 
-	ctx = resilience.WithStatePersistor(ctx, p.state, fmt.Sprintf("%s-%.8s", version, commit))
-	err := p.unpublish(ctx, version, commit, steamroll)
+	var err error
+	ctx, err = resilience.WithStatePersistor(ctx, p.state, fmt.Sprintf("%s-%.8s", version, commit))
+	if err != nil {
+		return err
+	}
+
+	err = p.unpublish(ctx, version, commit, steamroll)
 	stateErr := resilience.PersistorError(ctx)
 	if stateErr != nil {
 		criticalStateErr := errorreport.MarkCritical(fmt.Errorf("cannot maintain state: %w", stateErr))
@@ -235,6 +240,8 @@ func (p *Publisher) unpublishFlavor(ctx context.Context, pub publication, steamr
 	}
 
 	if !pub.target.CanFuse() {
+		ctx = log.WithValues(ctx, "key", pub.manifestKey())
+
 		err = func() error {
 			pub.flavor.manifestMtx.Lock()
 			defer pub.flavor.manifestMtx.Unlock()
@@ -262,6 +269,7 @@ func (p *Publisher) unpublishGroup(ctx context.Context, groupPub *groupPublicati
 
 	for _, pub := range groupPub.publications {
 		dest := pub.destination().String()
+		pubCtx := log.WithValues(ctx, "flavor", pub.flavor.manifest.Flavor, "key", pub.manifestKey())
 
 		err := func() error {
 			pub.flavor.manifestMtx.Lock()
@@ -270,8 +278,8 @@ func (p *Publisher) unpublishGroup(ctx context.Context, groupPub *groupPublicati
 			delete(pub.flavor.manifest.PublishedImageMetadata, dest)
 			delete(pub.flavor.manifest.IndividualPublishedImageMetadata, dest)
 
-			log.Info(log.WithValues(ctx, "flavor", pub.flavor.manifest.Flavor), "Updating manifest")
-			inErr := cloudprovider.PutManifest(ctx, p.manifestTarget, pub.manifestKey(), pub.flavor.manifest)
+			log.Info(pubCtx, "Updating manifest")
+			inErr := cloudprovider.PutManifest(pubCtx, p.manifestTarget, pub.manifestKey(), pub.flavor.manifest)
 			if inErr != nil {
 				return errorreport.MarkCritical(fmt.Errorf("cannot put manifest for %s: %w", pub.flavor.manifest.Flavor, inErr))
 			}
@@ -285,6 +293,7 @@ func (p *Publisher) unpublishGroup(ctx context.Context, groupPub *groupPublicati
 
 	groupPub.groupManifest.Manifests = nil
 	groupPub.groupManifest.GLCIVersion = cli.Version(ctx)
+	ctx = log.WithValues(ctx, "key", groupPub.manifestKey())
 
 	log.Info(ctx, "Updating group manifest")
 	err := cloudprovider.PutGroupManifest(ctx, p.manifestTarget, groupPub.manifestKey(), groupPub.groupManifest)
@@ -297,6 +306,7 @@ func (p *Publisher) unpublishGroup(ctx context.Context, groupPub *groupPublicati
 
 func (*Publisher) unfuseGroup(ctx context.Context, groupPub *groupPublication, steamroll bool) error {
 	ctx = log.WithValues(ctx, "publishingGroup", groupPub.group, "targetType", groupPub.target.Type())
+	log.Info(ctx, "Unfusing group", "count", len(groupPub.manifests))
 
 	manifests := groupPub.manifests
 	seen := make(map[string]struct{}, len(groupPub.publications))
@@ -323,7 +333,6 @@ func (*Publisher) unfuseGroup(ctx context.Context, groupPub *groupPublication, s
 			continue
 		}
 
-		log.Info(ctx, "Unfusing group")
 		err := groupPub.target.Unfuse(ctx, manifests, pub.destinationKey, steamroll)
 		if err != nil {
 			return fmt.Errorf("cannot unfuse group %s from %s: %w", groupPub.group, groupPub.target.Type(), err)

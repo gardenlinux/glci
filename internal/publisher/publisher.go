@@ -344,7 +344,7 @@ func (p *Publisher) assembleFlavors(ctx context.Context, version, commit string)
 	fetchGroupManifests := concurrency.NewActivity(ctx)
 	for i := range groupPublications {
 		fetchGroupManifests.Go(func(ctx context.Context) error {
-			ctx = log.WithValues(ctx, "publishingGroup", groupPublications[i].group)
+			ctx = log.WithValues(ctx, "publishingGroup", groupPublications[i].group, "key", groupPublications[i].manifestKey())
 
 			log.Debug(ctx, "Retrieving group manifest")
 			groupManifest, inErr := cloudprovider.GetGroupManifest(ctx, p.manifestTarget, groupPublications[i].manifestKey())
@@ -368,6 +368,7 @@ func (p *Publisher) assembleFlavors(ctx context.Context, version, commit string)
 
 func (p *Publisher) fetchManifest(ctx context.Context, flavorConfig FlavorConfig, version, commit string) (*gardenlinux.Manifest, error) {
 	manifestKey := fmt.Sprintf("meta/singles/%s-%s-%.8s", flavorConfig.Flavor, version, commit)
+	ctx = log.WithValues(ctx, "key", manifestKey)
 
 	log.Debug(ctx, "Retrieving manifest")
 	manifest, err := cloudprovider.GetManifest(ctx, p.manifestSource, manifestKey)

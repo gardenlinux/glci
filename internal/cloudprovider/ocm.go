@@ -31,6 +31,7 @@ func init() {
 		p.world.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
 			return int(p.world.credsGen.Load())
 		}), guard.DelegatingTimeoutPolicy{})
+		p.world.uploadRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
 
 		return p
 	})
@@ -207,10 +208,11 @@ func (p *ocmTarget) PublishComponentDescriptor(ctx context.Context, version stri
 	if err != nil {
 		return fmt.Errorf("cannot add OCI manifest to local OCI store: %w", err)
 	}
-	ctx = log.WithValues(ctx, "digest", manifestDescriptor.Digest)
+	ref := p.ocmCfg.Repository + "/component-descriptors/" + d.Component.Name
+	ctx = log.WithValues(ctx, "repository", ref, "tag", version, "digest", manifestDescriptor.Digest)
 
 	var repository *ociRepository
-	repository, err = newOCIRepository(p.ocmCfg.Repository+"/component-descriptors/"+d.Component.Name, p.environment())
+	repository, err = newOCIRepository(ref, p.environment())
 	if err != nil {
 		return err
 	}

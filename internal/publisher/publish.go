@@ -19,8 +19,13 @@ import (
 func (p *Publisher) Publish(ctx context.Context, version, commit string, omitIrreversible, omitComponentDescriptor bool) error {
 	ctx = log.WithValues(ctx, "op", "publish", "version", version, "commit", commit)
 
-	ctx = resilience.WithStatePersistor(ctx, p.state, fmt.Sprintf("%s-%.8s", version, commit))
-	err := p.publish(ctx, version, commit, omitIrreversible, omitComponentDescriptor)
+	var err error
+	ctx, err = resilience.WithStatePersistor(ctx, p.state, fmt.Sprintf("%s-%.8s", version, commit))
+	if err != nil {
+		return err
+	}
+
+	err = p.publish(ctx, version, commit, omitIrreversible, omitComponentDescriptor)
 	stateErr := resilience.PersistorError(ctx)
 	if stateErr != nil {
 		criticalStateErr := errorreport.MarkCritical(fmt.Errorf("cannot maintain state: %w", stateErr))
@@ -261,11 +266,6 @@ func (p *Publisher) publishFlavor(ctx context.Context, pub publication) error {
 		ctx = log.WithValues(ctx, "publishingGroup", group)
 	}
 
-	uptime := cli.ExecTime(ctx)
-	if uptime != 0 && uptime.Hours() > 5 {
-		return errors.New("publishing taking too long, restart to resume")
-	}
-
 	batch := pub.flavor.manifest.Flavor
 	if group != "" {
 		batch = group
@@ -287,6 +287,7 @@ func (p *Publisher) publishFlavor(ctx context.Context, pub publication) error {
 	if err != nil {
 		return fmt.Errorf("cannot publish %s to %s: %w", pub.flavor.manifest.Flavor, pub.target.Type(), err)
 	}
+	ctx = log.WithValues(ctx, "key", pub.manifestKey())
 
 	err = func() error {
 		pub.flavor.manifestMtx.Lock()
@@ -331,20 +332,27 @@ func (p *Publisher) publishGroup(ctx context.Context, groupPub *groupPublication
 
 	outputs := make(map[string]any, len(groupPub.publications))
 	for i := range groupPub.publications {
-		pub := groupPub.publications[i]
+		destinationKey := groupPub.publications[i].destinationKey
 
-		output, ok := outputs[pub.destinationKey]
-		if !ok {
-			var err error
-			output, err = groupPub.target.Fuse(ctx, groupPub.manifests, pub.destinationKey)
-			if err != nil {
-				return fmt.Errorf("cannot fuse group %s to %s: %w", groupPub.group, groupPub.target.Type(), err)
-			}
-
-			outputs[pub.destinationKey] = output
+		_, ok := outputs[destinationKey]
+		if ok {
+			continue
 		}
 
+		output, err := groupPub.target.Fuse(ctx, groupPub.manifests, destinationKey)
+		if err != nil {
+			return fmt.Errorf("cannot fuse group %s to %s: %w", groupPub.group, groupPub.target.Type(), err)
+		}
+
+		outputs[destinationKey] = output
+	}
+
+	for i := range groupPub.publications {
+		pub := groupPub.publications[i]
 		dest := pub.destination().String()
+		pubCtx := log.WithValues(ctx, "flavor", pub.flavor.manifest.Flavor, "key", pub.manifestKey())
+
+		output := outputs[pub.destinationKey]
 		err := func() error {
 			pub.flavor.manifestMtx.Lock()
 			defer pub.flavor.manifestMtx.Unlock()
@@ -354,8 +362,8 @@ func (p *Publisher) publishGroup(ctx context.Context, groupPub *groupPublication
 			}
 			pub.flavor.manifest.PublishedImageMetadata[dest] = output
 
-			log.Info(log.WithValues(ctx, "flavor", pub.flavor.manifest.Flavor), "Updating manifest")
-			inErr := cloudprovider.PutManifest(ctx, p.manifestTarget, pub.manifestKey(), pub.flavor.manifest)
+			log.Info(pubCtx, "Updating manifest")
+			inErr := cloudprovider.PutManifest(pubCtx, p.manifestTarget, pub.manifestKey(), pub.flavor.manifest)
 			if inErr != nil {
 				return fmt.Errorf("cannot put manifest for %s: %w", pub.flavor.manifest.Flavor, inErr)
 			}
@@ -373,6 +381,7 @@ func (p *Publisher) publishGroup(ctx context.Context, groupPub *groupPublication
 		GLCIVersion:     cli.Version(ctx),
 		Manifests:       groupPub.manifestKeys,
 	}
+	ctx = log.WithValues(ctx, "key", groupPub.manifestKey())
 
 	log.Info(ctx, "Updating group manifest")
 	resilience.RemoveCompletedOperations(ctx, groupPub.group)

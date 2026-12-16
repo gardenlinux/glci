@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -15,9 +17,11 @@ import (
 	compute "cloud.google.com/go/compute/apiv1"
 	"cloud.google.com/go/compute/apiv1/computepb"
 	"cloud.google.com/go/storage"
+	"github.com/google/uuid"
 	"github.com/googleapis/gax-go/v2"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 	transporthttp "google.golang.org/api/transport/http"
 
@@ -99,7 +103,9 @@ type gcpEnvironment struct {
 	tokenSource gcpTokenSource
 	credsGen    atomic.Int64
 
-	retrier guard.Retrier
+	retrier        guard.Retrier
+	storageRetrier guard.Retrier
+	uploadRetrier  guard.Retrier
 
 	storageClient          *storage.Client
 	imagesClient           *compute.ImagesClient
@@ -120,12 +126,14 @@ func (p *gcp) isConfigured() bool {
 }
 
 type gcpOperationState struct {
-	Blob  string `json:"blob,omitzero"`
-	Image string `json:"image,omitzero"`
+	Blob         string `json:"blob,omitzero"`
+	PublishToken string `json:"publish_token,omitzero"`
+	ID           string `json:"id,omitzero"`
 }
 
 type gcpPublishingOutput struct {
 	Project string `yaml:"gcp_project_name,omitzero"`
+	ID      string `yaml:"gcp_image_id,omitzero"`
 	Image   string `yaml:"gcp_image_name,omitzero"`
 }
 
@@ -179,16 +187,14 @@ func (p *gcp) applyCredentials(ctx context.Context, rawCreds map[string]any) err
 		return nil
 	}
 
-	t, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return errors.New("unexpected default transport type")
+	var retryTransport http.RoundTripper
+	retryTransport, err = guard.NewRetryTransport()
+	if err != nil {
+		return err
 	}
 
-	t = t.Clone()
-	t.DialContext = guard.TimeoutDialContext(t.DialContext, guard.Timeout)
-	t.ResponseHeaderTimeout = guard.Timeout
 	var transport http.RoundTripper
-	transport, err = transporthttp.NewTransport(ctx, guard.NewRetryRoundTripper(t), option.WithTokenSource(&environment.tokenSource))
+	transport, err = transporthttp.NewTransport(ctx, retryTransport, option.WithTokenSource(&environment.tokenSource))
 	if err != nil {
 		return fmt.Errorf("cannot create transport: %w", err)
 	}
@@ -216,7 +222,7 @@ func (p *gcp) applyCredentials(ctx context.Context, rawCreds map[string]any) err
 		}
 	}()
 
-	storageClient, err = storage.NewClient(ctx, option.WithHTTPClient(c))
+	storageClient, err = storage.NewClient(ctx, option.WithHTTPClient(c), option.WithoutAuthentication())
 	if err != nil {
 		return fmt.Errorf("cannot create storage client: %w", err)
 	}
@@ -225,11 +231,13 @@ func (p *gcp) applyCredentials(ctx context.Context, rawCreds map[string]any) err
 	if err != nil {
 		return fmt.Errorf("cannot create images client: %w", err)
 	}
+	*imagesClient.CallOptions = compute.ImagesCallOptions{}
 
 	globalOperationsClient, err = compute.NewGlobalOperationsRESTClient(ctx, option.WithHTTPClient(c))
 	if err != nil {
 		return fmt.Errorf("cannot create global operations client: %w", err)
 	}
+	*globalOperationsClient.CallOptions = compute.GlobalOperationsCallOptions{}
 
 	environment.storageClient = storageClient
 	environment.imagesClient = imagesClient
@@ -292,7 +300,7 @@ func (p *gcp) IsPublished(manifest *gardenlinux.Manifest, key string) (bool, err
 		return false, err
 	}
 
-	return gcpOutput.Project != "" && gcpOutput.Image != "", nil
+	return gcpOutput.Project != "" && gcpOutput.ID != "", nil
 }
 
 func (p *gcp) Publish(ctx context.Context, flavor string, manifest *gardenlinux.Manifest, key string) (PublishingOutput, error) {
@@ -334,31 +342,37 @@ func (p *gcp) Publish(ctx context.Context, flavor string, manifest *gardenlinux.
 	}
 	ctx = log.WithValues(ctx, "secureBoot", secureBoot)
 
-	ctx = resilience.BeginOperation(ctx, "publish/"+image, &gcpOperationState{})
+	publishToken := uuid.NewString()
+	ctx = resilience.BeginOperation(ctx, "publish/"+image, &gcpOperationState{
+		PublishToken: publishToken,
+	})
 	var blob, blobURL string
 	blob, blobURL, err = p.uploadBlob(ctx, p.source, imagePath.Key, image)
 	if err != nil {
 		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot upload blob for image %s: %w", image, err))
 	}
 
-	err = p.insertImage(ctx, blobURL, image, arch, secureBoot, pk, kek, db)
+	var imageID string
+	imageID, err = p.insertImage(ctx, blobURL, publishToken, image, arch, secureBoot, pk, kek, db)
 	if err != nil {
 		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot insert image %s from blob %s: %w", image, blob, err))
 	}
+	ctx = log.WithValues(ctx, "imageID", imageID)
 
-	err = p.deleteBlob(ctx, blob, false)
+	err = p.deleteBlob(ctx, blob)
 	if err != nil {
 		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot delete blob %s: %w", blob, err))
 	}
 
-	err = p.makePublic(ctx, image)
+	err = p.makePublic(ctx, imageID)
 	if err != nil {
-		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot make image %s public: %w", image, err))
+		return nil, resilience.FailOperation(ctx, fmt.Errorf("cannot make image ID %s public: %w", imageID, err))
 	}
 	resilience.CompleteOperation(ctx)
 
 	return &gcpPublishingOutput{
 		Project: p.pubCfg.Project,
+		ID:      imageID,
 		Image:   image,
 	}, nil
 }
@@ -376,6 +390,7 @@ func (*gcp) prepareSecureBoot(ctx context.Context, source ObjectSource, manifest
 			if inErr != nil {
 				return fmt.Errorf("missing secureboot PK: %w", inErr)
 			}
+			ctx = log.WithValues(ctx, "key", pkFile.Key)
 
 			var rawPK []byte
 			rawPK, inErr = getObjectBytes(ctx, source, pkFile.Key)
@@ -392,6 +407,7 @@ func (*gcp) prepareSecureBoot(ctx context.Context, source ObjectSource, manifest
 			if inErr != nil {
 				return fmt.Errorf("missing KEK: %w", inErr)
 			}
+			ctx = log.WithValues(ctx, "key", kekFile.Key)
 
 			var rawKEK []byte
 			rawKEK, inErr = getObjectBytes(ctx, source, kekFile.Key)
@@ -408,6 +424,7 @@ func (*gcp) prepareSecureBoot(ctx context.Context, source ObjectSource, manifest
 			if inErr != nil {
 				return fmt.Errorf("missing DB: %w", inErr)
 			}
+			ctx = log.WithValues(ctx, "key", dbFile.Key)
 
 			var rawDB []byte
 			rawDB, inErr = getObjectBytes(ctx, source, dbFile.Key)
@@ -440,9 +457,13 @@ func (p *gcp) uploadBlob(ctx context.Context, source ObjectSource, key, image st
 		_ = obj.Close()
 	}()
 
+	resilience.UpdateOperation(ctx, func(s *gcpOperationState) *gcpOperationState {
+		s.Blob = blob
+		return s
+	})
 	log.Info(ctx, "Uploading blob")
 	bucket := p.environment().storageClient.Bucket(p.pubCfg.Bucket)
-	err = p.environment().retrier.Do(ctx, "put object", func(ctx context.Context) error {
+	err = p.environment().uploadRetrier.Do(ctx, "put object", func(ctx context.Context) error {
 		inErr := func() error {
 			_, inInErr := obj.Seek(0, io.SeekStart)
 			if inInErr != nil {
@@ -457,8 +478,7 @@ func (p *gcp) uploadBlob(ctx context.Context, source ObjectSource, key, image st
 					Initial: guard.RetryBaseDelay,
 					Max:     guard.RetryMaxDelay,
 				})).NewWriter(writeCtx)
-			w.ChunkTransferTimeout = guard.Timeout
-			w.ChunkRetryDeadline = (guard.Timeout + guard.RetryMaxDelay) * (guard.Retries + 1)
+			w.ChunkRetryDeadline = time.Duration(math.MaxInt64)
 
 			_, inInErr = io.Copy(w, obj)
 			if inInErr != nil {
@@ -481,10 +501,6 @@ func (p *gcp) uploadBlob(ctx context.Context, source ObjectSource, key, image st
 	if err != nil {
 		return "", "", err
 	}
-	resilience.UpdateOperation(ctx, func(s *gcpOperationState) *gcpOperationState {
-		s.Blob = blob
-		return s
-	})
 	log.Debug(ctx, "Blob uploaded")
 
 	err = obj.Close()
@@ -493,7 +509,8 @@ func (p *gcp) uploadBlob(ctx context.Context, source ObjectSource, key, image st
 	}
 
 	var url string
-	err = p.environment().retrier.Do(ctx, "sign url", func(_ context.Context) error {
+	log.Debug(ctx, "Signing URL")
+	err = p.environment().storageRetrier.Do(ctx, "sign url", func(context.Context) error {
 		accessID, inErr := p.environment().tokenSource.serviceAccountEmail()
 		if inErr != nil {
 			return fmt.Errorf("cannot get service account email: %w", inErr)
@@ -518,7 +535,9 @@ func (p *gcp) uploadBlob(ctx context.Context, source ObjectSource, key, image st
 	return blob, url, nil
 }
 
-func (p *gcp) insertImage(ctx context.Context, disk, image, arch string, secureBoot bool, pk, kek, db string) error {
+func (p *gcp) insertImage(ctx context.Context, disk, publishToken, image, arch string, secureBoot bool, pk, kek, db string) (string,
+	error,
+) {
 	imageResource := &computepb.Image{
 		Architecture: &arch,
 		GuestOsFeatures: []*computepb.GuestOsFeature{
@@ -531,6 +550,9 @@ func (p *gcp) insertImage(ctx context.Context, disk, image, arch string, secureB
 			{
 				Type: new("GVNIC"),
 			},
+		},
+		Labels: map[string]string{
+			"publish_token": publishToken,
 		},
 		Name: &image,
 		RawDisk: &computepb.RawDisk{
@@ -558,6 +580,8 @@ func (p *gcp) insertImage(ctx context.Context, disk, image, arch string, secureB
 		}
 	}
 
+	requestID := uuid.NewString()
+
 	log.Info(ctx, "Inserting image")
 	var op *compute.Operation
 	err := p.environment().retrier.Do(ctx, "insert image", func(ctx context.Context) error {
@@ -565,17 +589,8 @@ func (p *gcp) insertImage(ctx context.Context, disk, image, arch string, secureB
 		op, inErr = p.environment().imagesClient.Insert(ctx, &computepb.InsertImageRequest{
 			ImageResource: imageResource,
 			Project:       p.pubCfg.Project,
-		}, gax.WithRetry(func() gax.Retryer {
-			return &countingRetrier{
-				retrier: gax.OnHTTPCodes(gax.Backoff{
-					Initial:    guard.RetryBaseDelay,
-					Max:        guard.RetryMaxDelay,
-					Multiplier: 2,
-				}, http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable,
-					http.StatusGatewayTimeout),
-				retries: guard.Retries,
-			}
-		}))
+			RequestId:     &requestID,
+		})
 		if inErr != nil {
 			return fmt.Errorf("cannot insert image: %w", inErr)
 		}
@@ -583,42 +598,115 @@ func (p *gcp) insertImage(ctx context.Context, disk, image, arch string, secureB
 		return nil
 	})
 	if err != nil {
-		return err
+		return "", err
+	}
+	targetID := op.Proto().GetTargetId()
+	if targetID == 0 {
+		return "", errors.New("missing target ID")
+	}
+	imageID := strconv.FormatUint(targetID, 10)
+	ctx = log.WithValues(ctx, "imageID", imageID)
+	resilience.UpdateOperation(ctx, func(s *gcpOperationState) *gcpOperationState {
+		s.ID = imageID
+		return s
+	})
+
+	err = p.removePublishToken(ctx, imageID)
+	if err != nil {
+		return "", fmt.Errorf("cannot remove publish token from image ID %s: %w", imageID, err)
 	}
 	resilience.UpdateOperation(ctx, func(s *gcpOperationState) *gcpOperationState {
-		s.Image = image
+		s.PublishToken = ""
 		return s
 	})
 
 	err = p.awaitOperation(ctx, "await image insertion", op.Name())
 	if err != nil {
-		return fmt.Errorf("cannot insert image: %w", err)
+		return "", fmt.Errorf("cannot await image insertion: %w", err)
 	}
 	log.Info(ctx, "Image ready")
+
+	return imageID, nil
+}
+
+func (p *gcp) removePublishToken(ctx context.Context, imageID string) error {
+	var op *compute.Operation
+	err := p.environment().retrier.Do(ctx, "set labels", func(ctx context.Context) error {
+		log.Debug(ctx, "Getting image")
+		img, inErr := p.environment().imagesClient.Get(ctx, &computepb.GetImageRequest{
+			Image:   imageID,
+			Project: p.pubCfg.Project,
+		})
+		if inErr != nil {
+			return fmt.Errorf("cannot get image: %w", inErr)
+		}
+
+		labels := img.GetLabels()
+		_, ok := labels["publish_token"]
+		if !ok {
+			return nil
+		}
+		delete(labels, "publish_token")
+
+		log.Debug(ctx, "Setting labels")
+		op, inErr = p.environment().imagesClient.SetLabels(ctx, &computepb.SetLabelsImageRequest{
+			GlobalSetLabelsRequestResource: &computepb.GlobalSetLabelsRequest{
+				LabelFingerprint: img.LabelFingerprint,
+				Labels:           labels,
+			},
+			Project:  p.pubCfg.Project,
+			Resource: imageID,
+		})
+		if inErr != nil {
+			return fmt.Errorf("cannot set labels: %w", inErr)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if op == nil {
+		return nil
+	}
+
+	err = p.awaitOperation(ctx, "await labels", op.Name())
+	if err != nil {
+		return fmt.Errorf("cannot await labels: %w", err)
+	}
 
 	return nil
 }
 
-func (p *gcp) deleteBlob(ctx context.Context, blob string, steamroll bool) error {
+func (p *gcp) deleteBlob(ctx context.Context, blob string) error {
 	log.Info(ctx, "Deleting blob")
-	err := p.environment().retrier.Do(ctx, "delete blob", func(ctx context.Context) error {
-		inErr := p.environment().storageClient.Bucket(p.pubCfg.Bucket).Object(blob).Retryer(storage.WithMaxAttempts(guard.Retries+1),
-			storage.WithBackoff(gax.Backoff{
-				Initial: guard.RetryBaseDelay,
-				Max:     guard.RetryMaxDelay,
-			})).Delete(ctx)
+	object := p.environment().storageClient.Bucket(p.pubCfg.Bucket).Object(blob)
+	err := p.environment().storageRetrier.Do(ctx, "delete blob", func(ctx context.Context) error {
+		log.Debug(ctx, "Getting blob attributes")
+		attrs, inErr := object.Attrs(ctx)
 		if inErr != nil {
+			if errors.Is(inErr, storage.ErrObjectNotExist) {
+				return nil
+			}
+
+			return fmt.Errorf("cannot get attributes of blob %s: %w", blob, inErr)
+		}
+
+		inErr = object.If(storage.Conditions{
+			GenerationMatch: attrs.Generation,
+		}).Delete(ctx)
+		if inErr != nil {
+			if errors.Is(inErr, storage.ErrObjectNotExist) {
+				return nil
+			}
+
 			return fmt.Errorf("cannot delete blob %s: %w", blob, inErr)
 		}
 
 		return nil
 	})
 	if err != nil {
-		apiErr, ok := errors.AsType[*googleapi.Error](err)
-		if steamroll && ok && apiErr.Code == http.StatusNotFound {
-			log.Debug(ctx, "Blob not found but the steamroller keeps going")
-			return nil
-		}
 		return err
 	}
 	resilience.UpdateOperation(ctx, func(s *gcpOperationState) *gcpOperationState {
@@ -629,7 +717,7 @@ func (p *gcp) deleteBlob(ctx context.Context, blob string, steamroll bool) error
 	return nil
 }
 
-func (p *gcp) makePublic(ctx context.Context, image string) error {
+func (p *gcp) makePublic(ctx context.Context, imageID string) error {
 	log.Debug(ctx, "Setting IAM policy")
 	err := p.environment().retrier.Do(ctx, "set IAM policy", func(ctx context.Context) error {
 		_, inErr := p.environment().imagesClient.SetIamPolicy(ctx, &computepb.SetIamPolicyImageRequest{
@@ -648,18 +736,8 @@ func (p *gcp) makePublic(ctx context.Context, image string) error {
 				},
 			},
 			Project:  p.pubCfg.Project,
-			Resource: image,
-		}, gax.WithRetry(func() gax.Retryer {
-			return &countingRetrier{
-				retrier: gax.OnHTTPCodes(gax.Backoff{
-					Initial:    guard.RetryBaseDelay,
-					Max:        guard.RetryMaxDelay,
-					Multiplier: 2,
-				}, http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable,
-					http.StatusGatewayTimeout),
-				retries: guard.Retries,
-			}
-		}))
+			Resource: imageID,
+		})
 		if inErr != nil {
 			return fmt.Errorf("cannot set IAM policy: %w", inErr)
 		}
@@ -722,62 +800,103 @@ func (p *gcp) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest, key
 	if err != nil {
 		return fmt.Errorf("invalid manifest: %w", err)
 	}
-	if pubOut.Project == "" || pubOut.Image == "" {
+	if pubOut.Project == "" || pubOut.ID == "" {
 		return errors.New("invalid manifest: missing published images")
 	}
-	ctx = log.WithValues(ctx, "image", pubOut.Image, "project", pubOut.Project)
+	ctx = log.WithValues(ctx, "imageID", pubOut.ID, "project", pubOut.Project)
 
-	err = p.deleteImage(ctx, pubOut.Image, steamroll)
+	var exists bool
+	exists, err = p.imageExists(ctx, pubOut.ID)
 	if err != nil {
-		return fmt.Errorf("cannot delete image %s: %w", pubOut.Image, err)
+		return fmt.Errorf("cannot check existence of image ID %s: %w", pubOut.ID, err)
+	}
+
+	if !exists {
+		if steamroll {
+			log.Debug(ctx, "Image not found but the steamroller keeps going")
+			return nil
+		}
+
+		return fmt.Errorf("missing image ID %s", pubOut.ID)
+	}
+
+	err = p.deleteImage(ctx, pubOut.ID)
+	if err != nil {
+		return fmt.Errorf("cannot delete image ID %s: %w", pubOut.ID, err)
 	}
 
 	return nil
 }
 
-func (p *gcp) deleteImage(ctx context.Context, image string, steamroll bool) error {
+func (p *gcp) imageExists(ctx context.Context, imageID string) (bool, error) {
+	log.Debug(ctx, "Getting image")
+	var exists bool
+	err := p.environment().retrier.Do(ctx, "get image", func(ctx context.Context) error {
+		_, inErr := p.environment().imagesClient.Get(ctx, &computepb.GetImageRequest{
+			Image:   imageID,
+			Project: p.pubCfg.Project,
+		})
+		if inErr != nil {
+			apiErr, ok := errors.AsType[*googleapi.Error](inErr)
+			if ok && apiErr.Code == http.StatusNotFound {
+				return nil
+			}
+
+			return fmt.Errorf("cannot get image: %w", inErr)
+		}
+
+		exists = true
+
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+
+	return exists, nil
+}
+
+func (p *gcp) deleteImage(ctx context.Context, imageID string) error {
+	requestID := uuid.NewString()
+
 	log.Info(ctx, "Deleting image")
 	var op *compute.Operation
 	err := p.environment().retrier.Do(ctx, "delete image", func(ctx context.Context) error {
 		var inErr error
 		op, inErr = p.environment().imagesClient.Delete(ctx, &computepb.DeleteImageRequest{
-			Image:   image,
-			Project: p.pubCfg.Project,
-		}, gax.WithRetry(func() gax.Retryer {
-			return &countingRetrier{
-				retrier: gax.OnHTTPCodes(gax.Backoff{
-					Initial:    guard.RetryBaseDelay,
-					Max:        guard.RetryMaxDelay,
-					Multiplier: 2,
-				}, http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable,
-					http.StatusGatewayTimeout),
-				retries: guard.Retries,
-			}
-		}))
+			Image:     imageID,
+			Project:   p.pubCfg.Project,
+			RequestId: &requestID,
+		})
 		if inErr != nil {
+			apiErr, ok := errors.AsType[*googleapi.Error](inErr)
+			if ok && apiErr.Code == http.StatusNotFound {
+				return nil
+			}
+
 			return fmt.Errorf("cannot delete image: %w", inErr)
 		}
 
 		return nil
 	})
 	if err != nil {
-		apiErr, ok := errors.AsType[*googleapi.Error](err)
-		if steamroll && ok && apiErr.Code == http.StatusNotFound {
-			log.Debug(ctx, "Image not found but the steamroller keeps going")
-			return nil
-		}
 		return err
+	}
+
+	if op == nil {
+		return nil
 	}
 
 	err = p.awaitOperation(ctx, "await image deletion", op.Name())
 	if err != nil {
-		return fmt.Errorf("cannot delete image: %w", err)
+		return fmt.Errorf("cannot await image deletion: %w", err)
 	}
 
 	return nil
 }
 
 func (p *gcp) awaitOperation(ctx context.Context, operation, op string) error {
+	log.Debug(ctx, "Getting operation")
 	for {
 		var o *computepb.Operation
 		err := p.environment().retrier.Do(ctx, operation, func(ctx context.Context) error {
@@ -799,7 +918,7 @@ func (p *gcp) awaitOperation(ctx context.Context, operation, op string) error {
 		if o.GetStatus() == computepb.Operation_DONE {
 			code := o.GetHttpErrorStatusCode()
 			if code != 0 && (code < 200 || code > 299) {
-				return fmt.Errorf("operation failed with status %d: %s", code, o.GetHttpErrorMessage())
+				return fmt.Errorf("invalid operation status: expected 2xx, got %d: %q", code, o.GetHttpErrorMessage())
 			}
 
 			return nil
@@ -838,7 +957,7 @@ func (p *gcp) Rollback(ctx context.Context, operations map[string]resilience.Ope
 			rollbackTasks.Go(func(ctx context.Context) error {
 				ctx = log.WithValues(ctx, "blob", state.Blob)
 
-				inErr := p.deleteBlob(ctx, state.Blob, true)
+				inErr := p.deleteBlob(ctx, state.Blob)
 				if inErr != nil {
 					return fmt.Errorf("cannot delete blob %s: %w", state.Blob, inErr)
 				}
@@ -847,13 +966,25 @@ func (p *gcp) Rollback(ctx context.Context, operations map[string]resilience.Ope
 			})
 		}
 
-		if state.Image != "" {
+		if state.ID != "" || state.PublishToken != "" {
 			rollbackTasks.Go(func(ctx context.Context) error {
-				ctx = log.WithValues(ctx, "image", state.Image)
+				var inErr error
+				if state.ID != "" {
+					ctx = log.WithValues(ctx, "imageID", state.ID)
 
-				inErr := p.deleteImage(ctx, state.Image, true)
-				if inErr != nil {
-					return fmt.Errorf("cannot delete image %s: %w", state.Image, inErr)
+					inErr = p.deleteImage(ctx, state.ID)
+					if inErr != nil {
+						return fmt.Errorf("cannot delete image ID %s: %w", state.ID, inErr)
+					}
+				}
+
+				if state.PublishToken != "" {
+					ctx = log.WithValues(ctx, "publishToken", state.PublishToken)
+
+					inErr = p.deleteImages(ctx, state.PublishToken)
+					if inErr != nil {
+						return fmt.Errorf("cannot delete images with publish token %s: %w", state.PublishToken, inErr)
+					}
 				}
 
 				return nil
@@ -861,6 +992,43 @@ func (p *gcp) Rollback(ctx context.Context, operations map[string]resilience.Ope
 		}
 	}
 	return rollbackTasks.Wait()
+}
+
+func (p *gcp) deleteImages(ctx context.Context, publishToken string) error {
+	log.Debug(ctx, "Listing images")
+	var imageIDs []string
+	err := p.environment().retrier.Do(ctx, "list images", func(ctx context.Context) error {
+		imageIDs = make([]string, 0, 1)
+		images := p.environment().imagesClient.List(ctx, &computepb.ListImagesRequest{
+			Filter:  new(fmt.Sprintf("labels.publish_token = %q", publishToken)),
+			Project: p.pubCfg.Project,
+		})
+		for {
+			img, inErr := images.Next()
+			if errors.Is(inErr, iterator.Done) {
+				return nil
+			}
+			if inErr != nil {
+				return fmt.Errorf("cannot list images: %w", inErr)
+			}
+
+			imageIDs = append(imageIDs, strconv.FormatUint(img.GetId(), 10))
+		}
+	})
+	if err != nil {
+		return err
+	}
+
+	for _, imageID := range imageIDs {
+		imageCtx := log.WithValues(ctx, "strayImageID", imageID)
+
+		err = p.deleteImage(imageCtx, imageID)
+		if err != nil {
+			return fmt.Errorf("cannot delete image ID %s: %w", imageID, err)
+		}
+	}
+
+	return nil
 }
 
 func (p *gcp) Configure(rawCfg map[string]any) error {
@@ -881,9 +1049,11 @@ func (p *gcp) Configure(rawCfg map[string]any) error {
 	}
 
 	environment := p.environment()
-	environment.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
+	environment.retrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
+	environment.storageRetrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
 		return int(environment.credsGen.Load())
 	}), guard.DelegatingTimeoutPolicy{})
+	environment.uploadRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
 
 	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
 	if err != nil {
@@ -953,19 +1123,4 @@ func (p *gcp) destroyClients() error {
 	}
 
 	return err
-}
-
-type countingRetrier struct {
-	retrier gax.Retryer
-	retries int
-}
-
-func (r *countingRetrier) Retry(err error) (time.Duration, bool) {
-	pause, shouldRetry := r.retrier.Retry(err)
-	if !shouldRetry || r.retries <= 0 {
-		return 0, false
-	}
-	r.retries--
-
-	return pause, true
 }

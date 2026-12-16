@@ -2,7 +2,6 @@ package cloudprovider
 
 import (
 	"archive/tar"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -246,20 +245,17 @@ func (p *containerTarget) Fuse(ctx context.Context, manifests []*gardenlinux.Man
 	}
 	ctx = log.WithValues(ctx, "digest", descriptor.Digest)
 
-	ctx = resilience.BeginOperation(ctx, "fuse/"+ref+"/"+manifests[0].Version, &ociOperationState{})
-
 	log.Info(ctx, "Fusing OCI artifacts")
 
-	log.Debug(ctx, "Tagging artifact")
-	err = repository.pushReference(ctx, descriptor, bytes.NewReader(rawIndex), manifests[0].Version)
+	ctx = resilience.BeginOperation(ctx, "fuse/"+ref+"/"+manifests[0].Version, &ociOperationState{
+		Repository: ref,
+		Tag:        manifests[0].Version,
+	})
+	log.Debug(ctx, "Pushing image index")
+	err = repository.pushReference(ctx, descriptor, rawIndex, manifests[0].Version)
 	if err != nil {
 		return nil, resilience.FailOperation(ctx, err)
 	}
-	resilience.UpdateOperation(ctx, func(s *ociOperationState) *ociOperationState {
-		s.Repository = ref
-		s.Tag = manifests[0].Version
-		return s
-	})
 	resilience.CompleteOperation(ctx)
 
 	return ociPublishingOutput{

@@ -33,6 +33,8 @@ const (
 
 	retryJitter = time.Second * 3
 
+	keepAlive = time.Second * 30
+
 	generationalRetries = 2
 )
 
@@ -95,7 +97,7 @@ func (r Retrier) Do(ctx context.Context, operation string, run func(context.Cont
 		}
 
 		retry++
-		log.Debug(ctx, "Operation failed, retrying", "operation", operation, "attempt", retry)
+		log.Debug(ctx, "Operation failed, retrying", "operation", operation, "attempt", retry, "error", err)
 	}
 }
 
@@ -290,14 +292,14 @@ func NewRetryTransport() (http.RoundTripper, error) {
 	}
 
 	transport = transport.Clone()
-	transport.DialContext = TimeoutDialContext(transport.DialContext, Timeout)
+	transport.DialContext = TimeoutDialContext
+	transport.TLSHandshakeTimeout = Timeout
 	transport.ResponseHeaderTimeout = Timeout
 
-	return NewRetryRoundTripper(transport), nil
+	return newRetryRoundTripper(transport), nil
 }
 
-// NewRetryRoundTripper wraps roundTripper to retry requests that fail before reaching the server, keeping a seekable body open.
-func NewRetryRoundTripper(roundTripper http.RoundTripper) http.RoundTripper {
+func newRetryRoundTripper(roundTripper http.RoundTripper) http.RoundTripper {
 	return &retryTransport{
 		roundTripper: NewRewindableBodyRoundTripper(roundTripper),
 		policy:       NewConnectionRetryPolicy(CountingRetryPolicy{}),
@@ -388,44 +390,44 @@ func (t *rewindableBodyTransport) RoundTrip(req *http.Request) (*http.Response, 
 	return t.roundTripper.RoundTrip(req)
 }
 
-type timeoutError struct {
+type transientError struct {
 	err error
 }
 
-// NewTimeoutError returns a timeout error wrapping err so that a TimeoutRetryPolicy retries it.
-func NewTimeoutError(err error) error {
+// NewTransientError returns a transient error wrapping err so that a TransientRetryPolicy retries it.
+func NewTransientError(err error) error {
 	if err == nil {
-		err = errors.New("timed out")
+		err = errors.New("transient failure")
 	}
 
-	return &timeoutError{
+	return &transientError{
 		err: err,
 	}
 }
 
-func (e *timeoutError) Error() string {
+func (e *transientError) Error() string {
 	return e.err.Error()
 }
 
-func (e *timeoutError) Unwrap() error {
+func (e *transientError) Unwrap() error {
 	return e.err
 }
 
-// TimeoutRetryPolicy retries an operation that timed out and declines every other failure.
-type TimeoutRetryPolicy struct{}
+// TransientRetryPolicy retries an operation that failed transiently and declines every other failure.
+type TransientRetryPolicy struct{}
 
-// Begin starts a bounded sequence of exponentially backed off retries of timeout failures.
-func (TimeoutRetryPolicy) Begin() RetryDecider {
-	return &timeoutRetryDecider{}
+// Begin starts a bounded sequence of exponentially backed off retries of transient failures.
+func (TransientRetryPolicy) Begin() RetryDecider {
+	return &transientRetryDecider{}
 }
 
-type timeoutRetryDecider struct {
+type transientRetryDecider struct {
 	retry int
 }
 
-// NextRetry returns an exponentially growing pause until the budget is exhausted on a timeout failure and declines otherwise.
-func (d *timeoutRetryDecider) NextRetry(err error) (time.Duration, bool) {
-	_, ok := errors.AsType[*timeoutError](err)
+// NextRetry returns an exponentially growing pause until the budget is exhausted on a transient failure and declines otherwise.
+func (d *transientRetryDecider) NextRetry(err error) (time.Duration, bool) {
+	_, ok := errors.AsType[*transientError](err)
 	if !ok {
 		return RetryBaseDelay, false
 	}
@@ -479,24 +481,22 @@ func (p CustomTimeoutPolicy) Timeout() time.Duration {
 	return p.timeout
 }
 
-// TimeoutDialContext wraps a dial function so every connection it returns fails a read or write that makes no progress for timeout.
-func TimeoutDialContext(dial func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration,
-) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	if timeout <= 0 {
-		return dial
+// TimeoutDialContext dials within Timeout and returns a connection whose reads and writes fail after Timeout without progress.
+func TimeoutDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := net.Dialer{
+		Timeout:   Timeout,
+		KeepAlive: keepAlive,
 	}
 
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, err := dial(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-
-		return &timeoutConn{
-			Conn:    conn,
-			timeout: timeout,
-		}, nil
+	conn, err := dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
 	}
+
+	return &timeoutConn{
+		Conn:    conn,
+		timeout: Timeout,
+	}, nil
 }
 
 type timeoutConn struct {

@@ -41,7 +41,7 @@ func (p *file) Load() ([]byte, error) {
 		return nil, errors.New("config or ID not set")
 	}
 
-	state, err := os.ReadFile(p.key)
+	rawState, err := os.ReadFile(p.key)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			return nil, fmt.Errorf("cannot read file %s: %w", p.key, err)
@@ -49,15 +49,15 @@ func (p *file) Load() ([]byte, error) {
 		return nil, nil
 	}
 
-	return state, nil
+	return rawState, nil
 }
 
-func (p *file) Save(state []byte) error {
+func (p *file) Save(rawState []byte) error {
 	if !p.isConfigured() {
 		return errors.New("config or ID not set")
 	}
 
-	err := os.WriteFile(p.key, state, 0o644)
+	err := os.WriteFile(p.key, rawState, 0o644)
 	if err != nil {
 		return fmt.Errorf("cannot write file %s: %w", p.key, err)
 	}

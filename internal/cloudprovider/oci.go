@@ -1,6 +1,7 @@
 package cloudprovider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -92,6 +93,7 @@ type ociEnvironment struct {
 	registryCredential ociRegistryCredential
 	credsGen           atomic.Int64
 	retrier            guard.Retrier
+	uploadRetrier      guard.Retrier
 	client             *ociClient
 }
 
@@ -409,8 +411,8 @@ func (p *ociTarget) Rollback(ctx context.Context, operations map[string]resilien
 			return fmt.Errorf("repository %s not configured", state.Repository)
 		}
 
-		lctx := log.WithValues(ctx, "repository", state.Repository, "tag", state.Tag)
-		err = repository.deleteTag(lctx, state.Tag, true)
+		opCtx := log.WithValues(ctx, "repository", state.Repository, "tag", state.Tag)
+		err = repository.deleteTag(opCtx, state.Tag, true)
 		if err != nil {
 			return fmt.Errorf("cannot delete tag %s: %w", state.Tag, err)
 		}
@@ -422,22 +424,33 @@ func (p *ociTarget) Rollback(ctx context.Context, operations map[string]resilien
 func (r *ociRepository) deleteTag(ctx context.Context, tag string, steamroll bool) error {
 	log.Debug(ctx, "Resolving tag")
 	var descriptor specsv1.Descriptor
+	var exists bool
 	err := r.environment.retrier.Do(ctx, "resolve tag", func(ctx context.Context) error {
 		var inErr error
 		descriptor, inErr = r.repository.Resolve(ctx, tag)
 		if inErr != nil {
+			if errors.Is(inErr, errdef.ErrNotFound) {
+				return nil
+			}
+
 			return fmt.Errorf("cannot resolve tag: %w", inErr)
 		}
+
+		exists = true
 
 		return nil
 	})
 	if err != nil {
-		if steamroll && errors.Is(err, errdef.ErrNotFound) {
+		return err
+	}
+
+	if !exists {
+		if steamroll {
 			log.Debug(ctx, "Tag not found but the steamroller keeps going")
 			return nil
 		}
 
-		return err
+		return errors.New("missing tag")
 	}
 
 	log.Info(ctx, "Deleting image index")
@@ -449,24 +462,18 @@ func (c *ociClient) deleteIndex(ctx context.Context, repository *remote.Reposito
 		return c.deleteGHCRVersionTree(ctx, repository, descriptor, steamroll)
 	}
 
-	err := c.retrier.Do(ctx, "delete manifest", func(ctx context.Context) error {
+	return c.retrier.Do(ctx, "delete manifest", func(ctx context.Context) error {
 		inErr := repository.Manifests().Delete(ctx, descriptor)
 		if inErr != nil {
+			if errors.Is(inErr, errdef.ErrNotFound) {
+				return nil
+			}
+
 			return fmt.Errorf("cannot delete image index %s: %w", descriptor.Digest, inErr)
 		}
 
 		return nil
 	})
-	if err != nil {
-		if steamroll && errors.Is(err, errdef.ErrNotFound) {
-			log.Debug(ctx, "Image index not found but the steamroller keeps going")
-			return nil
-		}
-
-		return err
-	}
-
-	return nil
 }
 
 func (c *ociClient) deleteGHCRVersionTree(ctx context.Context, repository *remote.Repository, descriptor specsv1.Descriptor, steamroll bool,
@@ -480,10 +487,11 @@ func (c *ociClient) deleteGHCRVersionTree(ctx context.Context, repository *remot
 		if d.MediaType != specsv1.MediaTypeImageIndex {
 			return nil, nil
 		}
+		descriptorCtx := log.WithValues(ctx, "digest", d.Digest)
 
-		log.Debug(ctx, "Fetching image index", "digest", d.Digest)
+		log.Debug(descriptorCtx, "Fetching image index")
 		var rawIndex []byte
-		inErr := c.retrier.Do(ctx, "fetch image index", func(ctx context.Context) error {
+		inErr := c.retrier.Do(descriptorCtx, "fetch image index", func(ctx context.Context) error {
 			reader, inInErr := repository.Fetch(ctx, d)
 			if inInErr != nil {
 				return fmt.Errorf("cannot fetch image index: %w", inInErr)
@@ -516,25 +524,24 @@ func (c *ociClient) deleteGHCRVersionTree(ctx context.Context, repository *remot
 
 		return index.Manifests, nil
 	}, graph.PostOrder, func(d specsv1.Descriptor, _ int) error {
-		var id int64
-		var segment string
-		var inErr error
-		id, segment, ok, inErr = c.findGHCRVersionID(ctx, owner, pkg, d.Digest.String())
+		descriptorCtx := log.WithValues(ctx, "digest", d.Digest)
+
+		id, segment, exists, inErr := c.findGHCRVersionID(descriptorCtx, owner, pkg, d.Digest.String())
 		if inErr != nil {
 			return fmt.Errorf("cannot find version %s: %w", d.Digest, inErr)
 		}
 
-		if !ok {
+		if !exists {
 			if steamroll {
-				log.Debug(ctx, "Version not found but the steamroller keeps going", "digest", d.Digest)
+				log.Debug(descriptorCtx, "Version not found but the steamroller keeps going")
 				return nil
 			}
 
-			return fmt.Errorf("version %s not found", d.Digest)
+			return fmt.Errorf("missing version %s", d.Digest)
 		}
 
-		log.Debug(ctx, "Deleting package version", "digest", d.Digest)
-		inErr = c.deleteGHCRVersion(ctx, segment, owner, pkg, id)
+		log.Debug(descriptorCtx, "Deleting package version")
+		inErr = c.deleteGHCRVersion(descriptorCtx, segment, owner, pkg, id)
 		if inErr != nil {
 			return fmt.Errorf("cannot delete version %s: %w", d.Digest, inErr)
 		}
@@ -583,7 +590,7 @@ func (c *ociClient) findGHCRVersionID(ctx context.Context, owner, pkg, digest st
 }
 
 func (c *ociClient) resolveGHCROwnerSegment(ctx context.Context, owner string) (string, error) {
-	log.Debug(ctx, "Resolving package owner type")
+	log.Debug(ctx, "Getting user")
 	var ownerType string
 	err := c.retrier.Do(ctx, "get owner", func(ctx context.Context) error {
 		req, inErr := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/users/"+url.PathEscape(owner), nil)
@@ -603,13 +610,13 @@ func (c *ociClient) resolveGHCROwnerSegment(ctx context.Context, owner string) (
 		}()
 
 		if resp.StatusCode != http.StatusOK {
-			var message []byte
-			message, inErr = io.ReadAll(resp.Body)
+			var rawMessage []byte
+			rawMessage, inErr = io.ReadAll(resp.Body)
 			if inErr != nil {
-				return fmt.Errorf("unexpected status %q", resp.Status)
+				return fmt.Errorf("invalid response status: expected 200, got %d", resp.StatusCode)
 			}
 
-			return fmt.Errorf("unexpected status %q: %q", resp.Status, strings.TrimSpace(string(message)))
+			return fmt.Errorf("invalid response status: expected 200, got %d: %q", resp.StatusCode, strings.TrimSpace(string(rawMessage)))
 		}
 
 		var account struct {
@@ -676,13 +683,14 @@ func (c *ociClient) listGHCRVersionIDs(ctx context.Context, segment, owner, pkg 
 			}()
 
 			if resp.StatusCode != http.StatusOK {
-				var message []byte
-				message, inErr = io.ReadAll(resp.Body)
+				var rawMessage []byte
+				rawMessage, inErr = io.ReadAll(resp.Body)
 				if inErr != nil {
-					return fmt.Errorf("unexpected status %q", resp.Status)
+					return fmt.Errorf("invalid response status: expected 200, got %d", resp.StatusCode)
 				}
 
-				return fmt.Errorf("unexpected status %q: %q", resp.Status, strings.TrimSpace(string(message)))
+				return fmt.Errorf("invalid response status: expected 200, got %d: %q", resp.StatusCode,
+					strings.TrimSpace(string(rawMessage)))
 			}
 
 			inErr = json.NewDecoder(resp.Body).Decode(&versions)
@@ -734,14 +742,14 @@ func (c *ociClient) deleteGHCRVersion(ctx context.Context, segment, owner, pkg s
 			_ = resp.Body.Close()
 		}()
 
-		if resp.StatusCode != http.StatusNoContent {
-			var message []byte
-			message, inErr = io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+			var rawMessage []byte
+			rawMessage, inErr = io.ReadAll(resp.Body)
 			if inErr != nil {
-				return fmt.Errorf("unexpected status %q", resp.Status)
+				return fmt.Errorf("invalid response status: expected 204, got %d", resp.StatusCode)
 			}
 
-			return fmt.Errorf("unexpected status %q: %q", resp.Status, strings.TrimSpace(string(message)))
+			return fmt.Errorf("invalid response status: expected 204, got %d: %q", resp.StatusCode, strings.TrimSpace(string(rawMessage)))
 		}
 
 		inErr = resp.Body.Close()
@@ -754,7 +762,7 @@ func (c *ociClient) deleteGHCRVersion(ctx context.Context, segment, owner, pkg s
 }
 
 func (r *ociRepository) copyGraph(ctx context.Context, source content.ReadOnlyStorage, descriptor specsv1.Descriptor) error {
-	return r.environment.retrier.Do(ctx, "copy graph", func(ctx context.Context) error {
+	return r.environment.uploadRetrier.Do(ctx, "copy graph", func(ctx context.Context) error {
 		inErr := oras.CopyGraph(ctx, source, r.repository, descriptor, oras.DefaultCopyGraphOptions)
 		if inErr != nil {
 			return fmt.Errorf("cannot copy OCI artifact: %w", inErr)
@@ -765,7 +773,7 @@ func (r *ociRepository) copyGraph(ctx context.Context, source content.ReadOnlySt
 }
 
 func (r *ociRepository) tag(ctx context.Context, descriptor specsv1.Descriptor, tag string) error {
-	return r.environment.retrier.Do(ctx, "tag", func(ctx context.Context) error {
+	return r.environment.uploadRetrier.Do(ctx, "tag", func(ctx context.Context) error {
 		inErr := r.repository.Tag(ctx, descriptor, tag)
 		if inErr != nil {
 			return fmt.Errorf("cannot tag OCI artifact: %w", inErr)
@@ -775,9 +783,9 @@ func (r *ociRepository) tag(ctx context.Context, descriptor specsv1.Descriptor, 
 	})
 }
 
-func (r *ociRepository) pushReference(ctx context.Context, descriptor specsv1.Descriptor, reader io.Reader, tag string) error {
-	return r.environment.retrier.Do(ctx, "push reference", func(ctx context.Context) error {
-		inErr := r.repository.PushReference(ctx, descriptor, reader, tag)
+func (r *ociRepository) pushReference(ctx context.Context, descriptor specsv1.Descriptor, data []byte, tag string) error {
+	return r.environment.uploadRetrier.Do(ctx, "push reference", func(ctx context.Context) error {
+		inErr := r.repository.PushReference(ctx, descriptor, bytes.NewReader(data), tag)
 		if inErr != nil {
 			return fmt.Errorf("cannot push image index: %w", inErr)
 		}
@@ -870,6 +878,7 @@ func (p *ociTarget) Configure(rawCfg map[string]any) error {
 				environment.retrier = guard.NewRetrier(guard.NewGenerationalRetryPolicy(func() int {
 					return int(environment.credsGen.Load())
 				}), guard.DelegatingTimeoutPolicy{})
+				environment.uploadRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
 
 				p.environments[registryConfig] = environment
 			}
@@ -1031,8 +1040,9 @@ func newRetryTransport() (*retry.Transport, error) {
 	}
 
 	t = t.Clone()
+	t.DialContext = guard.TimeoutDialContext
+	t.TLSHandshakeTimeout = guard.Timeout
 	t.ResponseHeaderTimeout = guard.Timeout
-	t.DialContext = guard.TimeoutDialContext(t.DialContext, guard.Timeout)
 	transport := retry.NewTransport(guard.NewRewindableBodyRoundTripper(t))
 	transport.Policy = func() retry.Policy {
 		return &retry.GenericPolicy{
