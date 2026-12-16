@@ -233,7 +233,9 @@ GLCI retries all requests with backoff and applies timeouts appropriate to every
 
 ### Credential lifetime
 
-GLCI manages leased credentials and renews its Vault token, subject to Vault's maximum TTL limits, provided Vault allows their renewal. It attempts to revoke each lease when it finishes using the credential. On shutdown it also attempts to revoke the Vault token it obtained by logging in. It never revokes a supplied token. If a supplied token is not renewable, make sure its remaining lifetime covers the job.
+GLCI manages leased credentials and renews its Vault token, subject to Vault's maximum TTL limits, provided Vault allows their renewal. Renewal ends shortly before expiry, up to 20% of the TTL before the maximum lifetime. GLCI then reads a leased secret again, and logs in again if it obtained its token by logging in. It attempts to revoke each lease when it finishes using the credential. On shutdown it also attempts to revoke the Vault token it obtained by logging in. It never revokes a supplied token.
+
+When GLCI cannot keep its credentials valid, it logs an error and refuses new credential requests. This happens when renewal of a supplied token ends, when logging in again fails, or when reading a secret again fails. Operations already running continue, and the run fails only if an operation fails. Make sure a supplied token's maximum lifetime covers the job plus 20% of its TTL, counted from when the token was issued.
 
 
 ## Reference
@@ -433,7 +435,7 @@ Use `target: Aliyun`.
 
 Prepare an OSS staging bucket in the import region and ECS image import authorization, including access to OSS through `AliyunECSImageImportDefaultRole`. Grant access for import, region copies, public sharing, staging, and cleanup.
 
-GLCI publishes public ECS images in the selected regions. Unpublish deletes the images.
+GLCI publishes public ECS images in the selected regions. Unpublish deletes the images and their snapshots.
 
 #### OpenStack
 
@@ -473,7 +475,7 @@ Use `target: StackIT`.
 | `regions` | List of strings | Required, at least one | Regions in which to create images. Region names must be unique. |
 | `test` | Boolean | `false` | Add `-test` to the flavor portion of image names. |
 
-Prepare a project and a service account with access to create, upload, and delete images in that project in every configured region.
+Prepare a project and a service account with access to create, list, update, upload, and delete images in that project in every configured region.
 
 GLCI creates images in the project in every configured region and uploads the image artifacts to them directly. It does not share the images with other projects. Unpublish deletes the images.
 
