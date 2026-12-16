@@ -38,13 +38,13 @@ func publish(ctx context.Context, cfg *viper.Viper, _ []string) error {
 		return err
 	}
 
-	var stop func() error
-	stop, err = g.Start(ctx, g.Publisher)
+	var stop func(context.Context) error
+	stop, err = g.Start(ctx, false, g.Publisher)
 	if err != nil {
 		return fmt.Errorf("cannot start publisher: %w", err)
 	}
 	defer func() {
-		_ = stop()
+		_ = stop(context.WithoutCancel(ctx))
 	}()
 
 	if cfg.GetBool("replicate") {
@@ -67,5 +67,5 @@ func publish(ctx context.Context, cfg *viper.Viper, _ []string) error {
 		}
 	}
 
-	return stop()
+	return stop(context.WithoutCancel(ctx))
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -44,16 +45,16 @@ func RegisterImpl[T Module](cat *Category[T], typ string, ctor func(*Base) T) {
 }
 
 // ConfigureModule decodes, instantiates, registers, and configures a module.
-func (b *Base) ConfigureModule[T Module](cat *Category[T], rawCfg map[string]any) (T, error) {
-	return b.configureModule(cat, rawCfg)
+func ConfigureModule[T Module](b *Base, cat *Category[T], rawCfg map[string]any) (T, error) {
+	return configureModule(b, cat, rawCfg)
 }
 
 // ConfigureModules decodes, instantiates, registers, and configures every member of a SliceSlot.
-func (b *Base) ConfigureModules[T Module](cat *Category[T], slot SliceSlot[T]) ([]T, error) {
+func ConfigureModules[T Module](b *Base, cat *Category[T], slot SliceSlot[T]) ([]T, error) {
 	mods := make([]T, 0, len(slot.Items))
 	slice := make([]Module, 0, len(slot.Items))
 	for _, rawCfg := range slot.Items {
-		mod, err := b.configureModule(cat, rawCfg)
+		mod, err := configureModule(b, cat, rawCfg)
 		if err != nil {
 			return nil, err
 		}
@@ -72,7 +73,7 @@ func (b *Base) ConfigureModules[T Module](cat *Category[T], slot SliceSlot[T]) (
 	return mods, nil
 }
 
-func (b *Base) configureModule[T Module](cat *Category[T], rawCfg map[string]any) (T, error) {
+func configureModule[T Module](b *Base, cat *Category[T], rawCfg map[string]any) (T, error) {
 	var zero T
 
 	typ, _ := rawCfg[cat.selectorKey].(string)
@@ -180,23 +181,25 @@ func MaxSliceLen(rawCfg any) int {
 
 type keyCollector struct {
 	cache       map[reflect.Type][]fieldEntry
-	path        map[reflect.Type]struct{}
+	active      map[reflect.Type]struct{}
 	keys        []string
 	maxSliceLen int
 	err         error
 }
 
 type fieldEntry struct {
-	name     string
-	slotType reflect.Type
-	slice    bool
+	name         string
+	slotType     reflect.Type
+	sliceTyped   bool
+	remainTagged bool
+	structType   reflect.Type
 }
 
 // ConfigKeys walks root's tree and returns dotted leaf keys for every reachable config type, with maxSliceLen keys per SliceSlot field.
 func ConfigKeys(root Configurable, maxSliceLen int) ([]string, error) {
 	c := &keyCollector{
 		cache:       make(map[reflect.Type][]fieldEntry),
-		path:        make(map[reflect.Type]struct{}),
+		active:      make(map[reflect.Type]struct{}),
 		maxSliceLen: maxSliceLen,
 	}
 	c.walkType(reflect.TypeOf(root), "")
@@ -208,7 +211,7 @@ func (c *keyCollector) walkType(t reflect.Type, prefix string) {
 		return
 	}
 
-	_, ok := c.path[t]
+	_, ok := c.active[t]
 	if ok {
 		c.err = fmt.Errorf("config type cycle: type %v reachable from itself at %q", t, prefix)
 		return
@@ -220,40 +223,53 @@ func (c *keyCollector) walkType(t reflect.Type, prefix string) {
 		return
 	}
 
-	c.path[t] = struct{}{}
-	c.walkFields(configType, prefix)
-	delete(c.path, t)
+	c.active[t] = struct{}{}
+	c.walkFields(reflect.TypeOf(configType), prefix)
+	delete(c.active, t)
 }
 
-func (c *keyCollector) walkFields(configType any, prefix string) {
-	for _, f := range c.fieldEntries(configType) {
-		field := f.name
-		if prefix != "" {
+func (c *keyCollector) walkFields(t reflect.Type, prefix string) {
+	for _, f := range c.fieldEntries(t) {
+		var field string
+		switch {
+		case f.remainTagged:
+			field = prefix
+
+		case prefix != "":
 			field = prefix + "." + f.name
+
+		default:
+			field = f.name
 		}
 
-		if f.slotType == nil {
+		switch {
+		case f.structType != nil:
+			if len(c.fieldEntries(f.structType)) == 0 {
+				c.keys = append(c.keys, field)
+			} else {
+				c.walkFields(f.structType, field)
+			}
+
+		case f.slotType == nil:
 			c.keys = append(c.keys, field)
-			continue
-		}
 
-		if f.slice {
+		case f.sliceTyped:
 			c.walkSliceSlot(f.slotType, field)
-		} else {
+
+		default:
 			c.walkSingleSlot(f.slotType, field)
 		}
 	}
 }
 
-func (c *keyCollector) fieldEntries(configType any) []fieldEntry {
-	t := reflect.TypeOf(configType)
+func (c *keyCollector) fieldEntries(t reflect.Type) []fieldEntry {
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 
-	cached, ok := c.cache[t]
+	cachedEntries, ok := c.cache[t]
 	if ok {
-		return cached
+		return cachedEntries
 	}
 
 	var entries []fieldEntry
@@ -263,15 +279,17 @@ func (c *keyCollector) fieldEntries(configType any) []fieldEntry {
 			continue
 		}
 
-		name, _, _ := strings.Cut(tag, ",")
-		if name == "" || name == "-" {
+		name, options, _ := strings.Cut(tag, ",")
+		remainTagged := slices.Contains(strings.Split(options, ","), "remain")
+		if (name == "" || name == "-") && !remainTagged {
 			continue
 		}
 
 		var slot anySlot
 		var sliceSlot anySliceSlot
 		entry := fieldEntry{
-			name: name,
+			name:         name,
+			remainTagged: remainTagged,
 		}
 		switch {
 		case f.Type.Implements(anySlotType):
@@ -287,7 +305,14 @@ func (c *keyCollector) fieldEntries(configType any) []fieldEntry {
 				continue
 			}
 			entry.slotType = sliceSlot.sliceSlotType()
-			entry.slice = true
+			entry.sliceTyped = true
+
+		case f.Type.Kind() == reflect.Struct:
+			entry.structType = f.Type
+		}
+
+		if remainTagged && entry.slotType == nil {
+			continue
 		}
 		entries = append(entries, entry)
 	}

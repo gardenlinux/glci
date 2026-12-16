@@ -28,7 +28,7 @@ func init() {
 	module.RegisterImpl(PublishingTargetCategory, "RBSC", func(b *module.Base) PublishingTarget {
 		p := &rbscTarget{
 			ociTarget: &ociTarget{
-				base:     b,
+				Base:     b,
 				typeName: "RBSC",
 			},
 		}

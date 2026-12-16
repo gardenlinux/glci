@@ -25,7 +25,7 @@ func init() {
 
 // Publisher publishes Garden Linux releases.
 type Publisher struct {
-	base *module.Base
+	*module.Base
 
 	creds          credsprovider.CredsSource
 	sources        []cloudprovider.ObjectSource
@@ -75,7 +75,7 @@ type ocmFlavorConfig struct {
 // NewPublisher creates a publisher.
 func NewPublisher(b *module.Base) *Publisher {
 	return &Publisher{
-		base: b,
+		Base: b,
 	}
 }
 
@@ -92,7 +92,7 @@ func (p *Publisher) Configure(rawCfg map[string]any) error {
 	if p.cfg.Credentials == nil {
 		return errors.New("missing credentials")
 	}
-	p.creds, err = p.base.ConfigureModule(credsprovider.Category, p.cfg.Credentials)
+	p.creds, err = module.ConfigureModule(p.Base, credsprovider.Category, p.cfg.Credentials)
 	if err != nil {
 		return fmt.Errorf("cannot configure credentials: %w", err)
 	}
@@ -100,7 +100,7 @@ func (p *Publisher) Configure(rawCfg map[string]any) error {
 	if len(p.cfg.Sources.Items) == 0 {
 		return errors.New("missing sources")
 	}
-	p.sources, err = p.base.ConfigureModules(cloudprovider.ObjectSourceCategory, p.cfg.Sources)
+	p.sources, err = module.ConfigureModules(p.Base, cloudprovider.ObjectSourceCategory, p.cfg.Sources)
 	if err != nil {
 		return fmt.Errorf("cannot configure sources: %w", err)
 	}
@@ -108,7 +108,7 @@ func (p *Publisher) Configure(rawCfg map[string]any) error {
 	if len(p.cfg.Targets.Items) == 0 {
 		return errors.New("missing targets")
 	}
-	p.targets, err = p.base.ConfigureModules(cloudprovider.PublishingTargetCategory, p.cfg.Targets)
+	p.targets, err = module.ConfigureModules(p.Base, cloudprovider.PublishingTargetCategory, p.cfg.Targets)
 	if err != nil {
 		return fmt.Errorf("cannot configure targets: %w", err)
 	}
@@ -122,7 +122,7 @@ func (p *Publisher) Configure(rawCfg map[string]any) error {
 	if p.cfg.OCM.Target == nil {
 		return errors.New("missing OCM")
 	}
-	p.ocmTarget, err = p.base.ConfigureModule(cloudprovider.OCMTargetCategory, p.cfg.OCM.Target)
+	p.ocmTarget, err = module.ConfigureModule(p.Base, cloudprovider.OCMTargetCategory, p.cfg.OCM.Target)
 	if err != nil {
 		return fmt.Errorf("cannot configure OCM: %w", err)
 	}
@@ -130,7 +130,7 @@ func (p *Publisher) Configure(rawCfg map[string]any) error {
 	if p.cfg.State == nil {
 		return errors.New("missing state")
 	}
-	p.state, err = p.base.ConfigureModule(resilience.Category, p.cfg.State)
+	p.state, err = module.ConfigureModule(p.Base, resilience.Category, p.cfg.State)
 	if err != nil {
 		return fmt.Errorf("cannot configure state: %w", err)
 	}
@@ -138,7 +138,7 @@ func (p *Publisher) Configure(rawCfg map[string]any) error {
 	if p.cfg.ManifestSource == "" {
 		return errors.New("missing manifest source")
 	}
-	err = p.base.RegisterRef[cloudprovider.ObjectStore](p, &p.manifestSource, p.cfg.ManifestSource)
+	err = module.RegisterRef[cloudprovider.ObjectStore](p.Base, p, &p.manifestSource, p.cfg.ManifestSource)
 	if err != nil {
 		return fmt.Errorf("cannot register manifest source: %w", err)
 	}
@@ -147,7 +147,7 @@ func (p *Publisher) Configure(rawCfg map[string]any) error {
 	if manifestTargetID == "" {
 		manifestTargetID = p.cfg.ManifestSource
 	}
-	err = p.base.RegisterRef[cloudprovider.ObjectStore](p, &p.manifestTarget, manifestTargetID)
+	err = module.RegisterRef[cloudprovider.ObjectStore](p.Base, p, &p.manifestTarget, manifestTargetID)
 	if err != nil {
 		return fmt.Errorf("cannot register manifest target: %w", err)
 	}

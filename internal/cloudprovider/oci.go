@@ -36,9 +36,9 @@ func (p *ociTarget) Type() string {
 }
 
 type ociTarget struct {
+	*module.Base
 	noReplicationsTarget
 
-	base *module.Base
 	self module.Configurable
 
 	typeName                     string
@@ -895,12 +895,12 @@ func (p *ociTarget) Configure(rawCfg map[string]any) error {
 		}
 	}
 
-	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p.self, &p.credsSource)
+	err = module.RegisterTypeRef[credsprovider.CredsSource](p.Base, p.self, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ObjectSource](p.self, &p.source, p.pubCfg.Source)
+	err = module.RegisterRef[ObjectSource](p.Base, p.self, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}

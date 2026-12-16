@@ -54,13 +54,13 @@ func init() {
 
 	module.RegisterImpl(ObjectSourceCategory, "AWS", func(b *module.Base) ObjectSource {
 		return &awsSource{
-			base: b,
+			Base: b,
 		}
 	})
 
 	module.RegisterImpl(PublishingTargetCategory, "AWS", func(b *module.Base) PublishingTarget {
 		return &awsTarget{
-			base: b,
+			Base: b,
 		}
 	})
 }
@@ -92,7 +92,7 @@ func (p *awsTarget) PrimarySource() ObjectSource {
 }
 
 type awsSource struct {
-	base *module.Base
+	*module.Base
 
 	credsSource credsprovider.CredsSource
 
@@ -107,9 +107,8 @@ type awsSource struct {
 }
 
 type awsTarget struct {
+	*module.Base
 	nonFusableTarget
-
-	base *module.Base
 
 	credsSource credsprovider.CredsSource
 	source      ObjectSource
@@ -2324,7 +2323,7 @@ func (p *awsSource) Configure(rawCfg map[string]any) error {
 		policy: guard.DelegatingRetryPolicy{},
 	}, guard.DelegatingTimeoutPolicy{})
 
-	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
+	err = module.RegisterTypeRef[credsprovider.CredsSource](p.Base, p, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
@@ -2418,18 +2417,18 @@ func (p *awsTarget) Configure(rawCfg map[string]any) error {
 		}, guard.DelegatingTimeoutPolicy{})
 	}
 
-	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
+	err = module.RegisterTypeRef[credsprovider.CredsSource](p.Base, p, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ObjectSource](p, &p.source, p.pubCfg.Source)
+	err = module.RegisterRef[ObjectSource](p.Base, p, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}
 
 	if p.pubCfg.SourceChina != "" {
-		err = p.base.RegisterRef[MirrorObjectSource](p, &p.sourceChina, p.pubCfg.SourceChina)
+		err = module.RegisterRef[MirrorObjectSource](p.Base, p, &p.sourceChina, p.pubCfg.SourceChina)
 		if err != nil {
 			return fmt.Errorf("cannot register source: %w", err)
 		}

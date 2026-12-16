@@ -54,7 +54,7 @@ func init() {
 
 	module.RegisterImpl(PublishingTargetCategory, "Aliyun", func(b *module.Base) PublishingTarget {
 		return &aliyun{
-			base:         b,
+			Base:         b,
 			invalidDebug: invalidDebug,
 		}
 	})
@@ -77,10 +77,9 @@ func (p *aliyun) PrimarySource() ObjectSource {
 }
 
 type aliyun struct {
+	*module.Base
 	nonFusableTarget
 	noReplicationsTarget
-
-	base *module.Base
 
 	invalidDebug bool
 
@@ -1224,12 +1223,12 @@ func (p *aliyun) Configure(rawCfg map[string]any) error {
 		policy: guard.CountingRetryPolicy{},
 	}, guard.DelegatingTimeoutPolicy{})
 
-	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
+	err = module.RegisterTypeRef[credsprovider.CredsSource](p.Base, p, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
 
-	err = p.base.RegisterRef[ObjectSource](p, &p.source, p.pubCfg.Source)
+	err = module.RegisterRef[ObjectSource](p.Base, p, &p.source, p.pubCfg.Source)
 	if err != nil {
 		return fmt.Errorf("cannot register source: %w", err)
 	}

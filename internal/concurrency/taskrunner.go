@@ -181,7 +181,7 @@ func runTasks[T comparable](ctx context.Context, tasks []T, dependencies func(T)
 func dispatchTask[T comparable](ctx context.Context, activity Activity, completions chan<- completion[T],
 	run func(context.Context, T) (ResultSyncFunc, error), t T,
 ) {
-	activity.Go(func(_ context.Context) error {
+	activity.Go(func(context.Context) error {
 		c := completion[T]{
 			task: t,
 		}

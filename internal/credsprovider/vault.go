@@ -31,7 +31,7 @@ func init() {
 
 	module.RegisterImpl(Category, "Vault", func(b *module.Base) CredsSource {
 		return &vault{
-			base:            b,
+			Base:            b,
 			retrier:         guard.NewRetrier(guard.DelegatingRetryPolicy{}, guard.DelegatingTimeoutPolicy{}),
 			readRetrier:     guard.NewRetrier(guard.TransientRetryPolicy{}, guard.DelegatingTimeoutPolicy{}),
 			conflictRetrier: guard.NewRetrier(guard.NewConflictAwarePolicy(guard.DelegatingRetryPolicy{}), guard.DelegatingTimeoutPolicy{}),
@@ -46,7 +46,7 @@ func init() {
 }
 
 type vault struct {
-	base *module.Base
+	*module.Base
 
 	credsCfg        vaultConfig
 	vaultClient     *api.Client

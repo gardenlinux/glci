@@ -35,13 +35,13 @@ func unreplicate(ctx context.Context, cfg *viper.Viper, _ []string) error {
 		return err
 	}
 
-	var stop func() error
-	stop, err = g.Start(ctx, g.Publisher.SourceConfigurables()...)
+	var stop func(context.Context) error
+	stop, err = g.Start(ctx, false, g.Publisher.SourceConfigurables()...)
 	if err != nil {
 		return fmt.Errorf("cannot start object sources: %w", err)
 	}
 	defer func() {
-		_ = stop()
+		_ = stop(context.WithoutCancel(ctx))
 	}()
 
 	err = g.Publisher.Unreplicate(ctx, cfg.GetString("version"), cfg.GetString("commit"), cfg.GetBool("steamroll"))
@@ -49,5 +49,5 @@ func unreplicate(ctx context.Context, cfg *viper.Viper, _ []string) error {
 		return err
 	}
 
-	return stop()
+	return stop(context.WithoutCancel(ctx))
 }

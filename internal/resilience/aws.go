@@ -31,7 +31,7 @@ func init() {
 
 	module.RegisterImpl(Category, "AWS", func(b *module.Base) StatePersistor {
 		return &aws{
-			base: b,
+			Base: b,
 		}
 	})
 }
@@ -41,7 +41,7 @@ func (*aws) Type() string {
 }
 
 type aws struct {
-	base *module.Base
+	*module.Base
 
 	credsSource credsprovider.CredsSource
 
@@ -312,7 +312,7 @@ func (p *aws) Configure(rawCfg map[string]any) error {
 	}), guard.DelegatingTimeoutPolicy{})
 	p.uploadRetrier = guard.NewRetrier(guard.CountingRetryPolicy{}, guard.DelegatingTimeoutPolicy{})
 
-	err = p.base.RegisterTypeRef[credsprovider.CredsSource](p, &p.credsSource)
+	err = module.RegisterTypeRef[credsprovider.CredsSource](p.Base, p, &p.credsSource)
 	if err != nil {
 		return fmt.Errorf("cannot register credentials: %w", err)
 	}
