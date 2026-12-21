@@ -462,7 +462,7 @@ func (p *gcp) uploadBlob(ctx context.Context, source ObjectSource, key, image st
 	})
 	log.Info(ctx, "Uploading blob")
 	bucket := p.environment().storageClient.Bucket(p.pubCfg.Bucket)
-	err = p.environment().uploadRetrier.Do(ctx, "put object", func(ctx context.Context) error {
+	err = p.environment().uploadRetrier.Do(ctx, func(ctx context.Context) error {
 		inErr := func() error {
 			_, inInErr := obj.Seek(0, io.SeekStart)
 			if inInErr != nil {
@@ -509,7 +509,7 @@ func (p *gcp) uploadBlob(ctx context.Context, source ObjectSource, key, image st
 
 	var url string
 	log.Debug(ctx, "Signing URL")
-	err = p.environment().storageRetrier.Do(ctx, "sign url", func(context.Context) error {
+	err = p.environment().storageRetrier.Do(ctx, func(context.Context) error {
 		accessID, inErr := p.environment().tokenSource.serviceAccountEmail()
 		if inErr != nil {
 			return fmt.Errorf("cannot get service account email: %w", inErr)
@@ -583,7 +583,7 @@ func (p *gcp) insertImage(ctx context.Context, disk, publishToken, image, arch s
 
 	log.Info(ctx, "Inserting image")
 	var op *compute.Operation
-	err := p.environment().retrier.Do(ctx, "insert image", func(ctx context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		op, inErr = p.environment().imagesClient.Insert(ctx, &computepb.InsertImageRequest{
 			ImageResource: imageResource,
@@ -619,7 +619,7 @@ func (p *gcp) insertImage(ctx context.Context, disk, publishToken, image, arch s
 		return s
 	})
 
-	err = p.awaitOperation(ctx, "await image insertion", op.Name())
+	err = p.awaitOperation(ctx, op.Name())
 	if err != nil {
 		return "", fmt.Errorf("cannot await image insertion: %w", err)
 	}
@@ -630,7 +630,7 @@ func (p *gcp) insertImage(ctx context.Context, disk, publishToken, image, arch s
 
 func (p *gcp) removePublishToken(ctx context.Context, imageID string) error {
 	var op *compute.Operation
-	err := p.environment().retrier.Do(ctx, "set labels", func(ctx context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		log.Debug(ctx, "Getting image")
 		img, inErr := p.environment().imagesClient.Get(ctx, &computepb.GetImageRequest{
 			Image:   imageID,
@@ -670,7 +670,7 @@ func (p *gcp) removePublishToken(ctx context.Context, imageID string) error {
 		return nil
 	}
 
-	err = p.awaitOperation(ctx, "await labels", op.Name())
+	err = p.awaitOperation(ctx, op.Name())
 	if err != nil {
 		return fmt.Errorf("cannot await labels: %w", err)
 	}
@@ -681,7 +681,7 @@ func (p *gcp) removePublishToken(ctx context.Context, imageID string) error {
 func (p *gcp) deleteBlob(ctx context.Context, blob string) error {
 	log.Info(ctx, "Deleting blob")
 	object := p.environment().storageClient.Bucket(p.pubCfg.Bucket).Object(blob)
-	err := p.environment().storageRetrier.Do(ctx, "delete blob", func(ctx context.Context) error {
+	err := p.environment().storageRetrier.Do(ctx, func(ctx context.Context) error {
 		log.Debug(ctx, "Getting blob attributes")
 		attrs, inErr := object.Attrs(ctx)
 		if inErr != nil {
@@ -718,7 +718,7 @@ func (p *gcp) deleteBlob(ctx context.Context, blob string) error {
 
 func (p *gcp) makePublic(ctx context.Context, imageID string) error {
 	log.Debug(ctx, "Setting IAM policy")
-	err := p.environment().retrier.Do(ctx, "set IAM policy", func(ctx context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment().imagesClient.SetIamPolicy(ctx, &computepb.SetIamPolicyImageRequest{
 			GlobalSetPolicyRequestResource: &computepb.GlobalSetPolicyRequest{
 				Policy: &computepb.Policy{
@@ -830,7 +830,7 @@ func (p *gcp) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest, key
 func (p *gcp) imageExists(ctx context.Context, imageID string) (bool, error) {
 	log.Debug(ctx, "Getting image")
 	var exists bool
-	err := p.environment().retrier.Do(ctx, "get image", func(ctx context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment().imagesClient.Get(ctx, &computepb.GetImageRequest{
 			Image:   imageID,
 			Project: p.pubCfg.Project,
@@ -860,7 +860,7 @@ func (p *gcp) deleteImage(ctx context.Context, imageID string) error {
 
 	log.Info(ctx, "Deleting image")
 	var op *compute.Operation
-	err := p.environment().retrier.Do(ctx, "delete image", func(ctx context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		op, inErr = p.environment().imagesClient.Delete(ctx, &computepb.DeleteImageRequest{
 			Image:     imageID,
@@ -886,7 +886,7 @@ func (p *gcp) deleteImage(ctx context.Context, imageID string) error {
 		return nil
 	}
 
-	err = p.awaitOperation(ctx, "await image deletion", op.Name())
+	err = p.awaitOperation(ctx, op.Name())
 	if err != nil {
 		return fmt.Errorf("cannot await image deletion: %w", err)
 	}
@@ -894,11 +894,11 @@ func (p *gcp) deleteImage(ctx context.Context, imageID string) error {
 	return nil
 }
 
-func (p *gcp) awaitOperation(ctx context.Context, operation, op string) error {
+func (p *gcp) awaitOperation(ctx context.Context, op string) error {
 	log.Debug(ctx, "Getting operation")
 	for {
 		var o *computepb.Operation
-		err := p.environment().retrier.Do(ctx, operation, func(ctx context.Context) error {
+		err := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 			var inErr error
 			o, inErr = p.environment().globalOperationsClient.Get(ctx, &computepb.GetGlobalOperationRequest{
 				Operation: op,
@@ -996,7 +996,7 @@ func (p *gcp) Rollback(ctx context.Context, operations map[string]resilience.Ope
 func (p *gcp) deleteImages(ctx context.Context, publishToken string) error {
 	log.Debug(ctx, "Listing images")
 	var imageIDs []string
-	err := p.environment().retrier.Do(ctx, "list images", func(ctx context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		imageIDs = make([]string, 0, 1)
 		images := p.environment().imagesClient.List(ctx, &computepb.ListImagesRequest{
 			Filter:  new(fmt.Sprintf("labels.publish_token = %q", publishToken)),

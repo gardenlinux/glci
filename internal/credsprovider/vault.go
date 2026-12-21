@@ -386,7 +386,7 @@ func (p *vault) reestablishVault(ctx context.Context) error {
 
 	for _, id := range activeIDs {
 		err = p.deliverCreds(ctx, id, func(ctx context.Context, creds *vaultCreds) error {
-			return p.conflictRetrier.Do(ctx, "reactivate secrets", func(ctx context.Context) error {
+			return p.conflictRetrier.Do(ctx, func(ctx context.Context) error {
 				for _, key := range creds.secrets {
 					inErr := p.activateSecret(ctx, key, id)
 					if inErr != nil {
@@ -444,7 +444,7 @@ func (p *vault) login(ctx context.Context) error {
 			return fmt.Errorf("cannot create AppRole: %w", err)
 		}
 
-		err = p.retrier.Do(ctx, "log in", func(ctx context.Context) error {
+		err = p.retrier.Do(ctx, func(ctx context.Context) error {
 			var inErr error
 			p.vaultSecret, inErr = p.vaultClient.Auth().Login(ctx, appRole)
 			if inErr != nil {
@@ -468,7 +468,7 @@ func (p *vault) login(ctx context.Context) error {
 			return errors.New("empty JWT")
 		}
 
-		err := p.retrier.Do(ctx, "log in", func(ctx context.Context) error {
+		err := p.retrier.Do(ctx, func(ctx context.Context) error {
 			var inErr error
 			mountPath := fmt.Sprintf("auth/%s/login", p.credsCfg.JWTMountPath)
 			p.vaultSecret, inErr = p.vaultClient.Logical().WriteWithContext(ctx, mountPath, map[string]any{
@@ -502,7 +502,7 @@ func (p *vault) loginWithToken(ctx context.Context, token string) error {
 	p.vaultClient.SetToken(token)
 
 	log.Debug(ctx, "Looking up token")
-	err := p.retrier.Do(ctx, "look up token", func(ctx context.Context) error {
+	err := p.retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		p.vaultSecret, inErr = p.vaultClient.Auth().Token().LookupSelfWithContext(ctx)
 		if inErr != nil {
@@ -639,7 +639,7 @@ func (p *vault) Stop(ctx context.Context) error {
 func (p *vault) revokeVault(ctx context.Context, client *api.Client) {
 	log.Debug(ctx, "Revoking token")
 
-	_ = p.revokeRetrier.Do(context.WithoutCancel(ctx), "revoke token", func(ctx context.Context) error {
+	_ = p.revokeRetrier.Do(context.WithoutCancel(ctx), func(ctx context.Context) error {
 		return client.Auth().Token().RevokeSelfWithContext(ctx, "")
 	})
 }
@@ -691,7 +691,7 @@ func (p *vault) AcquireCreds(ctx context.Context, id CredsID, apply ApplyCredsFu
 
 	var credsData map[string]any
 	var proceed bool
-	err = p.conflictRetrier.Do(ctx, "acquire credentials", func(ctx context.Context) error {
+	err = p.conflictRetrier.Do(ctx, func(ctx context.Context) error {
 		var startGen uint64
 		func() {
 			p.loginMtx.Lock()
@@ -869,7 +869,7 @@ func (p *vault) readSecret(ctx context.Context, key string) (*api.Secret, *api.L
 	log.Debug(ctx, "Reading secret")
 
 	var secret *api.Secret
-	err := p.readRetrier.Do(ctx, "read secret", func(ctx context.Context) error {
+	err := p.readRetrier.Do(ctx, func(ctx context.Context) error {
 		resp, inErr := p.vaultClient.Logical().ReadRawWithContext(ctx, key)
 		if resp != nil {
 			defer func() {
@@ -1068,7 +1068,7 @@ func (p *vault) revokeSecret(ctx context.Context, leaseID string) {
 
 	log.Debug(ctx, "Revoking lease")
 
-	_ = p.revokeRetrier.Do(context.WithoutCancel(ctx), "revoke secret", func(ctx context.Context) error {
+	_ = p.revokeRetrier.Do(context.WithoutCancel(ctx), func(ctx context.Context) error {
 		return p.vaultClient.Sys().RevokeWithContext(ctx, leaseID)
 	})
 }

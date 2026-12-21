@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -37,6 +38,14 @@ func run() int {
 			ctx = concurrency.WithInlineMode(ctx, true)
 		}
 		ctx = cli.WithVersion(ctx, version)
+		context.AfterFunc(ctx, func() {
+			cause := context.Cause(ctx)
+			if errors.Is(cause, context.Canceled) {
+				return
+			}
+
+			log.Info(ctx, "Stopping", "cause", cause.Error())
+		})
 		return ctx, nil
 	})
 	if err != nil {

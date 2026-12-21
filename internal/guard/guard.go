@@ -71,33 +71,25 @@ func NewRetrier(retryPolicy RetryPolicy, timeoutPolicy TimeoutPolicy) Retrier {
 }
 
 // Do runs an operation until it succeeds or the Retrier's policy gives up.
-func (r Retrier) Do(ctx context.Context, operation string, run func(context.Context) error) error {
+func (r Retrier) Do(ctx context.Context, run func(context.Context) error) error {
 	decider := r.retryPolicy.Begin()
 
-	var err error
 	var retry int
 	for {
-		ctxErr := ctx.Err()
-		if ctxErr != nil {
-			return ctxErr
-		}
-
-		err = r.run(ctx, run)
+		err := r.run(ctx, run)
 		if err == nil {
 			return nil
 		}
 
-		var proceed bool
-		proceed, ctxErr = decideAndWait(ctx, decider, err)
+		proceed, ctxErr := decideAndWait(ctx, decider, err, "Operation", "attempt", retry+1)
 		if ctxErr != nil {
-			return ctxErr
+			return fmt.Errorf("cannot retry: %w", ctxErr)
 		}
 		if !proceed {
 			return err
 		}
 
 		retry++
-		log.Debug(ctx, "Operation failed, retrying", "operation", operation, "attempt", retry, "error", err)
 	}
 }
 
@@ -315,25 +307,28 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
 	decider := t.policy.Begin()
 
+	var retry int
 	for {
 		resp, err := t.roundTripper.RoundTrip(req)
 		if err == nil {
 			return resp, nil
 		}
 
-		proceed, ctxErr := decideAndWait(ctx, decider, err)
+		if req.Body != nil && req.GetBody == nil {
+			return nil, err
+		}
+
+		proceed, ctxErr := decideAndWait(ctx, decider, err, "Request", "method", req.Method, "host", req.URL.Host, "attempt", retry+1)
 		if ctxErr != nil {
-			return nil, ctxErr
+			return nil, fmt.Errorf("cannot retry request: %w", ctxErr)
 		}
 		if !proceed {
 			return nil, err
 		}
 
-		if req.Body != nil {
-			if req.GetBody == nil {
-				return nil, err
-			}
+		retry++
 
+		if req.Body != nil {
 			body, bodyErr := req.GetBody()
 			if bodyErr != nil {
 				return nil, errors.Join(err, fmt.Errorf("cannot retry: cannot reset request body: %w", bodyErr))
@@ -601,16 +596,15 @@ func (r *retryingReader) Read(p []byte) (int, error) {
 				return 0, fmt.Errorf("cannot read content: %w", r.readErr)
 			}
 
-			proceed, ctxErr := decideAndWait(r.ctx, decider, r.readErr)
+			proceed, ctxErr := decideAndWait(r.ctx, decider, r.readErr, "Content read", "offset", r.offset, "attempt", retry+1)
 			if ctxErr != nil {
-				return 0, ctxErr
+				return 0, fmt.Errorf("cannot retry read: %w", ctxErr)
 			}
 			if !proceed {
 				return 0, fmt.Errorf("cannot read content: %w", r.readErr)
 			}
 
 			retry++
-			log.Debug(r.ctx, "Content read failed, retrying", "offset", r.offset, "retry", retry)
 
 			r.readErr = r.open(r.offset)
 			if r.readErr != nil {
@@ -772,11 +766,17 @@ func (r *retryingReader) Size() int64 {
 	return r.content.Size
 }
 
-func decideAndWait(ctx context.Context, decider RetryDecider, err error) (bool, error) {
+func decideAndWait(ctx context.Context, decider RetryDecider, err error, operation string, keysAndValues ...any) (bool, error) {
+	if ctx.Err() != nil {
+		return false, nil //nolint:nilerr // Context state check, not an error to propagate.
+	}
+
 	pause, shouldRetry := decider.NextRetry(err)
 	if !shouldRetry {
 		return false, nil
 	}
+
+	log.Debug(ctx, operation+" failed, will retry", append(keysAndValues, "error", err)...)
 
 	timer := time.NewTimer(pause)
 	select {

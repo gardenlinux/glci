@@ -208,7 +208,7 @@ func (s awsContentSource) Open(ctx context.Context, offset int64, identity strin
 		input.IfMatch = &identity
 	}
 	var output *s3.GetObjectOutput
-	err := s.retrier.Do(ctx, "get object", func(ctx context.Context) error {
+	err := s.retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		output, inErr = s.s3Client.GetObject(ctx, input)
 		if inErr != nil {
@@ -251,8 +251,8 @@ func (p *aws) Save(rawState []byte) error {
 		return errors.New("config or ID not set")
 	}
 
-	return p.uploadRetrier.Do(context.Background(), "put object", func(ctx context.Context) error {
-		return p.retrier.Do(ctx, "put object", func(ctx context.Context) error {
+	return p.uploadRetrier.Do(context.Background(), func(ctx context.Context) error {
+		return p.retrier.Do(ctx, func(ctx context.Context) error {
 			_, inErr := p.s3Client.PutObject(ctx, &s3.PutObjectInput{
 				Bucket:          &p.stateCfg.Bucket,
 				Key:             &p.key,
@@ -274,7 +274,7 @@ func (p *aws) Clear() error {
 		return errors.New("config or ID not set")
 	}
 
-	return p.retrier.Do(context.Background(), "delete object", func(ctx context.Context) error {
+	return p.retrier.Do(context.Background(), func(ctx context.Context) error {
 		_, inErr := p.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
 			Bucket: &p.stateCfg.Bucket,
 			Key:    &p.key,

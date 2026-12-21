@@ -178,7 +178,7 @@ func (p *openstack) applyCredentials(ctx context.Context, region string, rawCred
 
 	ctx = log.WithValues(ctx, "region", region)
 	log.Debug(ctx, "Authenticating")
-	err = environment.retrier.Do(ctx, "authenticate", func(ctx context.Context) error {
+	err = environment.retrier.Do(ctx, func(ctx context.Context) error {
 		inErr := openstacksdk.Authenticate(ctx, providerClient, gophercloud.AuthOptions{
 			IdentityEndpoint:            creds.AuthURL,
 			ApplicationCredentialID:     creds.ApplicationCredentialID,
@@ -474,7 +474,7 @@ func (p *openstack) createImage(ctx context.Context, region, imageID, image stri
 	environment := p.environment(region)
 
 	log.Info(ctx, "Creating image")
-	return environment.retrier.Do(ctx, "create image", func(ctx context.Context) error {
+	return environment.retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := images.Create(ctx, environment.imagesClient, images.CreateOpts{
 			Name:            image,
 			ID:              imageID,
@@ -510,7 +510,7 @@ func (p *openstack) importImage(ctx context.Context, region string, source Objec
 	environment := p.environment(region)
 
 	log.Debug(ctx, "Importing image")
-	return environment.retrier.Do(ctx, "import image", func(ctx context.Context) error {
+	return environment.retrier.Do(ctx, func(ctx context.Context) error {
 		inErr := imageimport.Create(ctx, environment.imagesClient, imageID, imageimport.CreateOpts{
 			Name: imageimport.WebDownloadMethod,
 			URI:  url,
@@ -536,11 +536,11 @@ func (p *openstack) waitForImage(ctx context.Context, imageID, region string) er
 	environment := p.environment(region)
 
 	log.Debug(ctx, "Getting image")
-	return environment.imageRetrier.Do(ctx, "wait for image", func(ctx context.Context) error {
+	return environment.imageRetrier.Do(ctx, func(ctx context.Context) error {
 		var status images.ImageStatus
 		for status != images.ImageStatusActive {
 			var img *images.Image
-			inErr := environment.retrier.Do(ctx, "get image", func(ctx context.Context) error {
+			inErr := environment.retrier.Do(ctx, func(ctx context.Context) error {
 				var inInErr error
 				img, inInErr = images.Get(ctx, environment.imagesClient, imageID).Extract()
 				if inInErr != nil {
@@ -674,7 +674,7 @@ func (p *openstack) imageExists(ctx context.Context, imageID, region string) (bo
 
 	log.Debug(ctx, "Getting image")
 	var exists bool
-	err := environment.retrier.Do(ctx, "get image", func(ctx context.Context) error {
+	err := environment.retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := images.Get(ctx, environment.imagesClient, imageID).Extract()
 		if inErr != nil {
 			if gophercloud.ResponseCodeIs(inErr, http.StatusNotFound) {
@@ -702,7 +702,7 @@ func (p *openstack) deleteImage(ctx context.Context, imageID, region string) err
 	}
 
 	log.Info(ctx, "Deleting image")
-	return environment.retrier.Do(ctx, "delete image", func(ctx context.Context) error {
+	return environment.retrier.Do(ctx, func(ctx context.Context) error {
 		inErr := images.Delete(ctx, environment.imagesClient, imageID).ExtractErr()
 		if inErr != nil {
 			if gophercloud.ResponseCodeIs(inErr, http.StatusNotFound) {

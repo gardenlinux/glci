@@ -389,7 +389,7 @@ func (*azure) listRegions(ctx context.Context, retrier guard.Retrier, subscripti
 
 	log.Debug(ctx, "Listing locations")
 	var locations []*armsubscriptions.Location
-	err := retrier.Do(ctx, "list locations", func(ctx context.Context) error {
+	err := retrier.Do(ctx, func(ctx context.Context) error {
 		pager := subscriptionsClient.NewListLocationsPager(subscriptionID, nil)
 
 		locations = nil
@@ -591,7 +591,7 @@ func (p *azure) Publish(ctx context.Context, flavor string, manifest *gardenlinu
 
 		images, inErr := p.publish(ctx, flavor, p.source, imagePath.Key, image, imageVersion, arch, bios, secureBoot, pk, kek, db, false)
 		if inErr != nil {
-			return nil, inErr
+			return nil, fmt.Errorf("cannot publish: %w", inErr)
 		}
 		return func() error {
 			outputImages = append(outputImages, images...)
@@ -612,7 +612,7 @@ func (p *azure) Publish(ctx context.Context, flavor string, manifest *gardenlinu
 			images, inErr := p.publish(ctx, flavor, source, imagePath.Key, image, imageVersion, arch, bios, secureBoot, pk, kek, db,
 				true)
 			if inErr != nil {
-				return nil, inErr
+				return nil, fmt.Errorf("cannot publish to China: %w", inErr)
 			}
 
 			return func() error {
@@ -918,7 +918,7 @@ func (p *azure) createImageDefinition(ctx context.Context, imageDefinition, flav
 
 	log.Debug(ctx, "Getting image definition")
 	var exists bool
-	err := p.environment(china).retrier.Do(ctx, "get image definition", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment(china).galleryImagesClient.Get(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery, imageDefinition, nil)
 		if inErr != nil {
 			respErr, ok := errors.AsType[*azcore.ResponseError](inErr)
@@ -942,7 +942,7 @@ func (p *azure) createImageDefinition(ctx context.Context, imageDefinition, flav
 
 	log.Info(ctx, "Creating image definition")
 	var resumeToken string
-	err = p.environment(china).retrier.Do(ctx, "create image definition", func(ctx context.Context) error {
+	err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImagesClient.BeginCreateOrUpdate(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, armcompute.GalleryImage{
 				Location: &region,
@@ -991,7 +991,7 @@ func (p *azure) createImageDefinition(ctx context.Context, imageDefinition, flav
 	}
 
 	log.Debug(ctx, "Polling until done")
-	err = p.environment(china).retrier.Do(ctx, "await image definition", func(ctx context.Context) error {
+	err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImagesClient.BeginCreateOrUpdate(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, armcompute.GalleryImage{}, &armcompute.GalleryImagesClientBeginCreateOrUpdateOptions{
 				ResumeToken: resumeToken,
@@ -1038,7 +1038,7 @@ func (p *azure) importBlob(ctx context.Context, source ObjectSource, key, image 
 		return s
 	})
 	log.Debug(ctx, "Creating blob")
-	err = p.environment(china).storageRetrier.Do(ctx, "create blob", func(ctx context.Context) error {
+	err = p.environment(china).storageRetrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment(china).storageClient.ServiceClient().NewContainerClient(p.pubCfg.StorageContainer).
 			NewPageBlobClient(blob).Create(ctx, properties.Size, nil)
 		if inErr != nil {
@@ -1053,7 +1053,7 @@ func (p *azure) importBlob(ctx context.Context, source ObjectSource, key, image 
 	var offset int64
 	for offset < properties.Size {
 		block := min(properties.Size-offset, 4*1024*1024)
-		err = p.environment(china).storageRetrier.Do(ctx, "upload blob pages", func(ctx context.Context) error {
+		err = p.environment(china).storageRetrier.Do(ctx, func(ctx context.Context) error {
 			_, inErr := p.environment(china).storageClient.ServiceClient().NewContainerClient(p.pubCfg.StorageContainer).
 				NewPageBlobClient(blob).UploadPagesFromURL(ctx, url, offset, offset, block, nil)
 			if inErr != nil {
@@ -1091,7 +1091,7 @@ func (p *azure) createImage(ctx context.Context, blobURL, image string, bios, ch
 	log.Info(ctx, "Creating image")
 	var resumeToken string
 	var r armcompute.ImagesClientCreateOrUpdateResponse
-	err := p.environment(china).retrier.Do(ctx, "create image", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		poller, inErr := p.environment(china).imagesClient.BeginCreateOrUpdate(ctx, p.pubCfg.ResourceGroup, imageName, armcompute.Image{
 			Location: &region,
 			Properties: &armcompute.ImageProperties{
@@ -1136,7 +1136,7 @@ func (p *azure) createImage(ctx context.Context, blobURL, image string, bios, ch
 
 	if resumeToken != "" {
 		log.Debug(ctx, "Polling until done")
-		err = p.environment(china).retrier.Do(ctx, "await image", func(ctx context.Context) error {
+		err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 			poller, inErr := p.environment(china).imagesClient.BeginCreateOrUpdate(ctx, p.pubCfg.ResourceGroup, imageName,
 				armcompute.Image{}, &armcompute.ImagesClientBeginCreateOrUpdateOptions{
 					ResumeToken: resumeToken,
@@ -1221,7 +1221,7 @@ func (p *azure) createImageVersion(ctx context.Context, imageDefinition, imageVe
 
 	log.Info(ctx, "Creating image version")
 	var resumeToken string
-	err := p.environment(china).retrier.Do(ctx, "create image version", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImageVersionsClient.BeginCreateOrUpdate(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, imageVersion, armcompute.GalleryImageVersion{
 				Location: &region,
@@ -1279,7 +1279,7 @@ func (p *azure) createImageVersion(ctx context.Context, imageDefinition, imageVe
 	}
 
 	log.Debug(ctx, "Polling until done")
-	err = p.environment(china).retrier.Do(ctx, "await image version", func(ctx context.Context) error {
+	err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImageVersionsClient.BeginCreateOrUpdate(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, imageVersion, armcompute.GalleryImageVersion{},
 			&armcompute.GalleryImageVersionsClientBeginCreateOrUpdateOptions{
@@ -1313,7 +1313,7 @@ func (p *azure) getPublicID(ctx context.Context, imageDefinition, imageVersion s
 
 	log.Debug(ctx, "Getting gallery")
 	var gr armcompute.GalleriesClientGetResponse
-	err := p.environment(china).retrier.Do(ctx, "get gallery", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		gr, inErr = p.environment(china).galleriesClient.Get(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery, nil)
 		if inErr != nil {
@@ -1334,7 +1334,7 @@ func (p *azure) getPublicID(ctx context.Context, imageDefinition, imageVersion s
 
 	log.Debug(ctx, "Getting community gallery image version")
 	var givr armcompute.CommunityGalleryImageVersionsClientGetResponse
-	err = p.environment(china).retrier.Do(ctx, "get community gallery image version", func(ctx context.Context) error {
+	err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		givr, inErr = p.environment(china).communityGalleryImageVersionsClient.Get(ctx, region, publicName, imageDefinition, imageVersion,
 			nil)
@@ -1349,17 +1349,16 @@ func (p *azure) getPublicID(ctx context.Context, imageDefinition, imageVersion s
 	respErr, ok := errors.AsType[*azcore.ResponseError](err)
 	if ok && respErr.StatusCode == http.StatusBadRequest && respErr.ErrorCode == "NoRegisteredProviderFound" {
 		log.Debug(ctx, "Getting community gallery image version with API version override")
-		err = p.environment(china).retrier.Do(ctx, "get community gallery image version with API version override",
-			func(ctx context.Context) error {
-				var inErr error
-				givr, inErr = p.environment(china).communityGalleryImageVersionsClientOverride.Get(ctx, region, publicName,
-					imageDefinition, imageVersion, nil)
-				if inErr != nil {
-					return fmt.Errorf("cannot get community gallery image version: %w", inErr)
-				}
+		err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
+			var inErr error
+			givr, inErr = p.environment(china).communityGalleryImageVersionsClientOverride.Get(ctx, region, publicName,
+				imageDefinition, imageVersion, nil)
+			if inErr != nil {
+				return fmt.Errorf("cannot get community gallery image version: %w", inErr)
+			}
 
-				return nil
-			})
+			return nil
+		})
 	}
 	// End Azure SDK issue 27470 workaround.
 	if err != nil {
@@ -1376,7 +1375,7 @@ func (p *azure) deleteBlob(ctx context.Context, blob string, china bool) error {
 	ctx = log.WithValues(ctx, "container", p.pubCfg.StorageContainer, "blob", blob)
 
 	log.Info(ctx, "Deleting blob")
-	err := p.environment(china).storageRetrier.Do(ctx, "delete blob", func(ctx context.Context) error {
+	err := p.environment(china).storageRetrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment(china).storageClient.ServiceClient().NewContainerClient(p.pubCfg.StorageContainer).
 			NewPageBlobClient(blob).Delete(ctx, &azblob.DeleteBlobOptions{
 			DeleteSnapshots: new(azblob.DeleteSnapshotsOptionTypeInclude),
@@ -1462,10 +1461,15 @@ func (p *azure) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest, k
 			ctx = log.WithValues(ctx, "cloud", img.Cloud, "imageID", img.ID)
 
 			china := img.Cloud == "china"
+			var inSuffix, fromSuffix string
+			if china {
+				inSuffix = " in China"
+				fromSuffix = " from China"
+			}
 
 			imageDefinition, imageVersion, exists, inErr := p.getMetadata(ctx, img.ID, china)
 			if inErr != nil {
-				return fmt.Errorf("cannot get metadata: %w", inErr)
+				return fmt.Errorf("cannot get metadata%s: %w", inSuffix, inErr)
 			}
 			if !exists {
 				if steamroll {
@@ -1473,18 +1477,19 @@ func (p *azure) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest, k
 					return nil
 				}
 
-				return errors.New("missing image version")
+				return fmt.Errorf("missing image version%s", inSuffix)
 			}
 			ctx = log.WithValues(ctx, "imageDefinition", imageDefinition, "imageVersion", imageVersion)
 
 			inErr = p.deleteImageVersion(ctx, imageDefinition, imageVersion, china)
 			if inErr != nil {
-				return fmt.Errorf("cannot delete image version %s for image definition %s: %w", imageVersion, imageDefinition, inErr)
+				return fmt.Errorf("cannot delete image version %s for image definition %s%s: %w", imageVersion, imageDefinition, fromSuffix,
+					inErr)
 			}
 
 			inErr = p.deleteEmptyImageDefinition(ctx, imageDefinition, china)
 			if inErr != nil {
-				return fmt.Errorf("cannot delete image definition %s: %w", imageDefinition, inErr)
+				return fmt.Errorf("cannot delete image definition %s%s: %w", imageDefinition, fromSuffix, inErr)
 			}
 
 			return nil
@@ -1504,7 +1509,7 @@ func (p *azure) getMetadata(ctx context.Context, imageID string, china bool) (st
 
 	log.Debug(ctx, "Getting gallery")
 	var gr armcompute.GalleriesClientGetResponse
-	err := p.environment(china).retrier.Do(ctx, "get gallery", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		gr, inErr = p.environment(china).galleriesClient.Get(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery, nil)
 		if inErr != nil {
@@ -1535,7 +1540,7 @@ func (p *azure) getMetadata(ctx context.Context, imageID string, china bool) (st
 
 	log.Debug(ctx, "Getting gallery image version")
 	var exists bool
-	err = p.environment(china).retrier.Do(ctx, "get gallery image version", func(ctx context.Context) error {
+	err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment(china).galleryImageVersionsClient.Get(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery, imageDefinition,
 			imageVersion, nil)
 		if inErr != nil {
@@ -1561,7 +1566,7 @@ func (p *azure) getMetadata(ctx context.Context, imageID string, china bool) (st
 func (p *azure) deleteImageVersion(ctx context.Context, imageDefinition, imageVersion string, china bool) error {
 	log.Info(ctx, "Deleting image version")
 	var resumeToken string
-	err := p.environment(china).retrier.Do(ctx, "delete image version", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImageVersionsClient.BeginDelete(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, imageVersion, nil)
 		if inErr != nil {
@@ -1593,7 +1598,7 @@ func (p *azure) deleteImageVersion(ctx context.Context, imageDefinition, imageVe
 	}
 
 	log.Debug(ctx, "Polling until done")
-	err = p.environment(china).retrier.Do(ctx, "await image version deletion", func(ctx context.Context) error {
+	err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImageVersionsClient.BeginDelete(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, imageVersion, &armcompute.GalleryImageVersionsClientBeginDeleteOptions{
 				ResumeToken: resumeToken,
@@ -1621,7 +1626,7 @@ func (p *azure) deleteImageVersion(ctx context.Context, imageDefinition, imageVe
 func (p *azure) deleteImage(ctx context.Context, image string, china bool) error {
 	log.Info(ctx, "Deleting image")
 	var resumeToken string
-	err := p.environment(china).retrier.Do(ctx, "delete image", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		poller, inErr := p.environment(china).imagesClient.BeginDelete(ctx, p.pubCfg.ResourceGroup, image, nil)
 		if inErr != nil {
 			return fmt.Errorf("cannot delete image: %w", inErr)
@@ -1649,7 +1654,7 @@ func (p *azure) deleteImage(ctx context.Context, image string, china bool) error
 
 	if resumeToken != "" {
 		log.Debug(ctx, "Polling until done")
-		err = p.environment(china).retrier.Do(ctx, "await image deletion", func(ctx context.Context) error {
+		err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 			poller, inErr := p.environment(china).imagesClient.BeginDelete(ctx, p.pubCfg.ResourceGroup, image,
 				&armcompute.ImagesClientBeginDeleteOptions{
 					ResumeToken: resumeToken,
@@ -1682,7 +1687,7 @@ func (p *azure) deleteImage(ctx context.Context, image string, china bool) error
 func (p *azure) deleteEmptyImageDefinition(ctx context.Context, imageDefinition string, china bool) error {
 	log.Debug(ctx, "Listing gallery image versions")
 	var page armcompute.GalleryImageVersionsClientListByGalleryImageResponse
-	err := p.environment(china).retrier.Do(ctx, "list gallery image versions", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		pager := p.environment(china).galleryImageVersionsClient.NewListByGalleryImagePager(p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, nil)
 		var inErr error
@@ -1703,7 +1708,7 @@ func (p *azure) deleteEmptyImageDefinition(ctx context.Context, imageDefinition 
 
 	log.Info(ctx, "Deleting image definition")
 	var resumeToken string
-	err = p.environment(china).retrier.Do(ctx, "delete image definition", func(ctx context.Context) error {
+	err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImagesClient.BeginDelete(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, nil)
 		if inErr != nil {
@@ -1735,7 +1740,7 @@ func (p *azure) deleteEmptyImageDefinition(ctx context.Context, imageDefinition 
 	}
 
 	log.Debug(ctx, "Polling until done")
-	err = p.environment(china).retrier.Do(ctx, "await image definition deletion", func(ctx context.Context) error {
+	err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		poller, inErr := p.environment(china).galleryImagesClient.BeginDelete(ctx, p.pubCfg.ResourceGroup, p.pubCfg.Gallery,
 			imageDefinition, &armcompute.GalleryImagesClientBeginDeleteOptions{
 				ResumeToken: resumeToken,

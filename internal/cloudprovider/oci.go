@@ -425,7 +425,7 @@ func (r *ociRepository) deleteTag(ctx context.Context, tag string, steamroll boo
 	log.Debug(ctx, "Resolving tag")
 	var descriptor specsv1.Descriptor
 	var exists bool
-	err := r.environment.retrier.Do(ctx, "resolve tag", func(ctx context.Context) error {
+	err := r.environment.retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		descriptor, inErr = r.repository.Resolve(ctx, tag)
 		if inErr != nil {
@@ -462,7 +462,7 @@ func (c *ociClient) deleteIndex(ctx context.Context, repository *remote.Reposito
 		return c.deleteGHCRVersionTree(ctx, repository, descriptor, steamroll)
 	}
 
-	return c.retrier.Do(ctx, "delete manifest", func(ctx context.Context) error {
+	return c.retrier.Do(ctx, func(ctx context.Context) error {
 		inErr := repository.Manifests().Delete(ctx, descriptor)
 		if inErr != nil {
 			if errors.Is(inErr, errdef.ErrNotFound) {
@@ -491,7 +491,7 @@ func (c *ociClient) deleteGHCRVersionTree(ctx context.Context, repository *remot
 
 		log.Debug(descriptorCtx, "Fetching image index")
 		var rawIndex []byte
-		inErr := c.retrier.Do(descriptorCtx, "fetch image index", func(ctx context.Context) error {
+		inErr := c.retrier.Do(descriptorCtx, func(ctx context.Context) error {
 			reader, inInErr := repository.Fetch(ctx, d)
 			if inInErr != nil {
 				return fmt.Errorf("cannot fetch image index: %w", inInErr)
@@ -592,7 +592,7 @@ func (c *ociClient) findGHCRVersionID(ctx context.Context, owner, pkg, digest st
 func (c *ociClient) resolveGHCROwnerSegment(ctx context.Context, owner string) (string, error) {
 	log.Debug(ctx, "Getting user")
 	var ownerType string
-	err := c.retrier.Do(ctx, "get owner", func(ctx context.Context) error {
+	err := c.retrier.Do(ctx, func(ctx context.Context) error {
 		req, inErr := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/users/"+url.PathEscape(owner), nil)
 		if inErr != nil {
 			return fmt.Errorf("cannot create request: %w", inErr)
@@ -665,7 +665,7 @@ func (c *ociClient) listGHCRVersionIDs(ctx context.Context, segment, owner, pkg 
 	page := 1
 	for {
 		var versions []ghcrVersion
-		err := c.retrier.Do(ctx, "list package versions", func(ctx context.Context) error {
+		err := c.retrier.Do(ctx, func(ctx context.Context) error {
 			req, inErr := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s&page=%d", versionsURL, page), nil)
 			if inErr != nil {
 				return fmt.Errorf("cannot create request: %w", inErr)
@@ -723,7 +723,7 @@ func (c *ociClient) listGHCRVersionIDs(ctx context.Context, segment, owner, pkg 
 }
 
 func (c *ociClient) deleteGHCRVersion(ctx context.Context, segment, owner, pkg string, id int64) error {
-	return c.retrier.Do(ctx, "delete package version", func(ctx context.Context) error {
+	return c.retrier.Do(ctx, func(ctx context.Context) error {
 		req, inErr := http.NewRequestWithContext(ctx, http.MethodDelete,
 			fmt.Sprintf("https://api.github.com/%s/%s/packages/container/%s/versions/%d", segment, url.PathEscape(owner),
 				url.PathEscape(pkg), id), nil)
@@ -762,7 +762,7 @@ func (c *ociClient) deleteGHCRVersion(ctx context.Context, segment, owner, pkg s
 }
 
 func (r *ociRepository) copyGraph(ctx context.Context, source content.ReadOnlyStorage, descriptor specsv1.Descriptor) error {
-	return r.environment.uploadRetrier.Do(ctx, "copy graph", func(ctx context.Context) error {
+	return r.environment.uploadRetrier.Do(ctx, func(ctx context.Context) error {
 		inErr := oras.CopyGraph(ctx, source, r.repository, descriptor, oras.DefaultCopyGraphOptions)
 		if inErr != nil {
 			return fmt.Errorf("cannot copy OCI artifact: %w", inErr)
@@ -773,7 +773,7 @@ func (r *ociRepository) copyGraph(ctx context.Context, source content.ReadOnlySt
 }
 
 func (r *ociRepository) tag(ctx context.Context, descriptor specsv1.Descriptor, tag string) error {
-	return r.environment.uploadRetrier.Do(ctx, "tag", func(ctx context.Context) error {
+	return r.environment.uploadRetrier.Do(ctx, func(ctx context.Context) error {
 		inErr := r.repository.Tag(ctx, descriptor, tag)
 		if inErr != nil {
 			return fmt.Errorf("cannot tag OCI artifact: %w", inErr)
@@ -784,7 +784,7 @@ func (r *ociRepository) tag(ctx context.Context, descriptor specsv1.Descriptor, 
 }
 
 func (r *ociRepository) pushReference(ctx context.Context, descriptor specsv1.Descriptor, data []byte, tag string) error {
-	return r.environment.uploadRetrier.Do(ctx, "push reference", func(ctx context.Context) error {
+	return r.environment.uploadRetrier.Do(ctx, func(ctx context.Context) error {
 		inErr := r.repository.PushReference(ctx, descriptor, bytes.NewReader(data), tag)
 		if inErr != nil {
 			return fmt.Errorf("cannot push image index: %w", inErr)

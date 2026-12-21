@@ -304,7 +304,7 @@ func (p *aliyun) listRegions(ctx context.Context, retrier guard.Retrier, c *clie
 
 	log.Debug(ctx, "Describing regions")
 	var r *client.DescribeRegionsResponse
-	err := retrier.Do(ctx, "describe regions", func(context.Context) error {
+	err := retrier.Do(ctx, func(context.Context) error {
 		var inErr error
 		r, inErr = c.DescribeRegionsWithOptions(&client.DescribeRegionsRequest{}, p.environment().runtimeOptions)
 		if inErr != nil {
@@ -538,7 +538,7 @@ func (p *aliyun) uploadBlob(ctx context.Context, source ObjectSource, key, image
 		return s
 	})
 	log.Info(ctx, "Uploading blob")
-	err = p.environment().uploadRetrier.Do(ctx, "put object", func(ctx context.Context) error {
+	err = p.environment().uploadRetrier.Do(ctx, func(ctx context.Context) error {
 		inErr := func() error {
 			_, inInErr := obj.Seek(0, io.SeekStart)
 			if inInErr != nil {
@@ -584,7 +584,7 @@ func (p *aliyun) importImage(ctx context.Context, blob, image, arch string, requ
 	log.Info(ctx, "Importing image")
 	clientToken := uuid.NewString()
 	var r *client.ImportImageResponse
-	err := p.environment().retrier.Do(ctx, "import image", func(context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(context.Context) error {
 		var inErr error
 		r, inErr = p.environment().ecsClients[p.pubCfg.Region].ImportImageWithOptions(&client.ImportImageRequest{
 			Architecture: &arch,
@@ -649,7 +649,7 @@ func (p *aliyun) deleteBlob(ctx context.Context, blob string) error {
 	ctx = log.WithValues(ctx, "bucket", p.pubCfg.Bucket, "blob", blob)
 
 	log.Info(ctx, "Deleting blob")
-	err := p.environment().storageRetrier.Do(ctx, "delete object", func(ctx context.Context) error {
+	err := p.environment().storageRetrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment().ossClient.DeleteObject(ctx, &oss.DeleteObjectRequest{
 			Bucket: &p.pubCfg.Bucket,
 			Key:    &blob,
@@ -675,7 +675,7 @@ func (p *aliyun) copyImage(ctx context.Context, image, imageID, region, toRegion
 	log.Info(ctx, "Copying image")
 	clientToken := uuid.NewString()
 	var r *client.CopyImageResponse
-	err := p.environment().retrier.Do(ctx, "copy image", func(context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(context.Context) error {
 		var inErr error
 		r, inErr = p.environment().ecsClients[region].CopyImageWithOptions(&client.CopyImageRequest{
 			ClientToken:          &clientToken,
@@ -711,7 +711,7 @@ func (p *aliyun) copyImage(ctx context.Context, image, imageID, region, toRegion
 func (p *aliyun) waitForImage(ctx context.Context, imageID, region string) ([]string, error) {
 	var snapshots []string
 	log.Debug(ctx, "Describing images")
-	err := p.environment().imageRetrier.Do(ctx, "wait for image", func(ctx context.Context) error {
+	err := p.environment().imageRetrier.Do(ctx, func(ctx context.Context) error {
 		var status string
 		for status != "Available" {
 			image, inErr := p.describeImage(ctx, imageID, region)
@@ -759,7 +759,7 @@ func (p *aliyun) waitForImage(ctx context.Context, imageID, region string) ([]st
 
 func (p *aliyun) describeImage(ctx context.Context, imageID, region string) (*client.DescribeImagesResponseBodyImagesImage, error) {
 	var r *client.DescribeImagesResponse
-	err := p.environment().retrier.Do(ctx, "describe images", func(context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(context.Context) error {
 		var inErr error
 		r, inErr = p.environment().ecsClients[region].DescribeImagesWithOptions(&client.DescribeImagesRequest{
 			ImageId:  &imageID,
@@ -767,7 +767,7 @@ func (p *aliyun) describeImage(ctx context.Context, imageID, region string) (*cl
 			Status:   new("Creating,Waiting,Available,UnAvailable,CreateFailed,Deprecated"),
 		}, p.environment().runtimeOptions)
 		if inErr != nil {
-			return inErr
+			return fmt.Errorf("cannot describe images: %w", inErr)
 		}
 
 		return nil
@@ -776,16 +776,16 @@ func (p *aliyun) describeImage(ctx context.Context, imageID, region string) (*cl
 		return nil, err
 	}
 	if r.Body == nil {
-		return nil, errors.New("missing body")
+		return nil, errors.New("cannot describe images: missing body")
 	}
 	if r.Body.Images == nil || len(r.Body.Images.Image) > 1 {
-		return nil, errors.New("missing images")
+		return nil, errors.New("cannot describe images: missing images")
 	}
 	if len(r.Body.Images.Image) == 0 {
 		return nil, nil
 	}
 	if r.Body.Images.Image[0] == nil {
-		return nil, errors.New("missing image")
+		return nil, errors.New("cannot describe images: missing image")
 	}
 
 	return r.Body.Images.Image[0], nil
@@ -809,7 +809,7 @@ func (*aliyun) imageSnapshots(image *client.DescribeImagesResponseBodyImagesImag
 func (p *aliyun) makePublic(ctx context.Context, imageID, region string, public, steamroll bool) error {
 	ctx = log.WithValues(ctx, "public", public)
 	log.Debug(ctx, "Modifying image share permission")
-	err := p.environment().retrier.Do(ctx, "modify image share permission", func(context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(context.Context) error {
 		_, inErr := p.environment().ecsClients[region].ModifyImageSharePermissionWithOptions(&client.ModifyImageSharePermissionRequest{
 			ImageId:  &imageID,
 			IsPublic: &public,
@@ -991,7 +991,7 @@ func (d *aliyunBlockedDeleteAwareDecider) NextRetry(err error) (time.Duration, b
 
 func (p *aliyun) deleteImage(ctx context.Context, imageID, region string) error {
 	log.Info(ctx, "Deleting image")
-	return p.environment().deleteImageRetrier.Do(ctx, "delete image", func(context.Context) error {
+	return p.environment().deleteImageRetrier.Do(ctx, func(context.Context) error {
 		_, inErr := p.environment().ecsClients[region].DeleteImageWithOptions(&client.DeleteImageRequest{
 			ImageId:  &imageID,
 			RegionId: &region,
@@ -1044,7 +1044,7 @@ func (p *aliyun) cancelImportTask(ctx context.Context, importTaskID, region stri
 	ctx = log.WithValues(ctx, "importTaskID", importTaskID)
 
 	log.Debug(ctx, "Cancelling task")
-	err := p.environment().retrier.Do(ctx, "cancel task", func(context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(context.Context) error {
 		_, inErr := p.environment().ecsClients[region].CancelTaskWithOptions(&client.CancelTaskRequest{
 			RegionId: &region,
 			TaskId:   &importTaskID,
@@ -1072,7 +1072,7 @@ func (p *aliyun) deleteSnapshots(ctx context.Context, snapshots []string, region
 		snapshotCtx := log.WithValues(ctx, "snapshot", snapshot)
 
 		log.Info(snapshotCtx, "Deleting snapshot")
-		err := p.environment().retrier.Do(snapshotCtx, "delete snapshot", func(context.Context) error {
+		err := p.environment().retrier.Do(snapshotCtx, func(context.Context) error {
 			_, inErr := p.environment().ecsClients[region].DeleteSnapshotWithOptions(&client.DeleteSnapshotRequest{
 				SnapshotId: &snapshot,
 				Force:      new(true),

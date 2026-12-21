@@ -337,7 +337,7 @@ func (p *awsTarget) applyCredentials(ctx context.Context, rawCreds map[string]an
 func (*awsTarget) listRegions(ctx context.Context, retrier guard.Retrier, ec2Client *ec2.Client) ([]string, error) {
 	log.Debug(ctx, "Describing regions")
 	var r *ec2.DescribeRegionsOutput
-	err := retrier.Do(ctx, "describe regions", func(ctx context.Context) error {
+	err := retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		r, inErr = ec2Client.DescribeRegions(ctx, &ec2.DescribeRegionsInput{})
 		if inErr != nil {
@@ -453,7 +453,7 @@ func (s awsContentSource) Open(ctx context.Context, offset int64, identity strin
 		input.IfMatch = &identity
 	}
 	var output *s3.GetObjectOutput
-	err := s.retrier.Do(ctx, "get object", func(ctx context.Context) error {
+	err := s.retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		output, inErr = s.s3Client.GetObject(ctx, input)
 		if inErr != nil {
@@ -515,7 +515,7 @@ func (p *awsSource) GetURL(ctx context.Context, key string) (string, error) {
 	ctx = log.WithValues(ctx, "awsBucket", p.srcCfg.Bucket)
 	log.Debug(ctx, "Getting presigned URL")
 	var presigned *signer.PresignedHTTPRequest
-	err := p.retrier.Do(ctx, "presign get object", func(ctx context.Context) error {
+	err := p.retrier.Do(ctx, func(ctx context.Context) error {
 		presignClient := s3.NewPresignClient(p.s3Client, func(o *s3.PresignOptions) {
 			o.Expires = time.Hour * 7
 		})
@@ -574,7 +574,7 @@ func (p *awsSource) getS3Properties(ctx context.Context, key string) (s3Properti
 	ctx = log.WithValues(ctx, "awsBucket", p.srcCfg.Bucket)
 	log.Debug(ctx, "Heading object")
 	var r *s3.HeadObjectOutput
-	err := p.retrier.Do(ctx, "head object", func(ctx context.Context) error {
+	err := p.retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
 			Bucket: &p.srcCfg.Bucket,
@@ -668,7 +668,7 @@ func (p *awsSource) Delete(ctx context.Context, key string, steamroll bool) erro
 
 	ctx = log.WithValues(ctx, "awsBucket", p.srcCfg.Bucket)
 	log.Debug(ctx, "Heading object")
-	err := p.retrier.Do(ctx, "head object", func(ctx context.Context) error {
+	err := p.retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
 			Bucket: &p.srcCfg.Bucket,
 			Key:    &key,
@@ -690,7 +690,7 @@ func (p *awsSource) Delete(ctx context.Context, key string, steamroll bool) erro
 	}
 
 	log.Debug(ctx, "Deleting object")
-	return p.retrier.Do(ctx, "delete object", func(ctx context.Context) error {
+	return p.retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
 			Bucket: &p.srcCfg.Bucket,
 			Key:    &key,
@@ -779,7 +779,7 @@ func (p *awsSource) put(ctx context.Context, key string, object io.Reader, conte
 	}
 
 	log.Debug(ctx, "Putting object")
-	err = p.uploadRetrier.Do(ctx, "put object", func(ctx context.Context) error {
+	err = p.uploadRetrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		if size <= multipartThreshold {
 			inErr = p.putSinglepart(ctx, key, obj, size, contentType, expectedETag)
@@ -834,7 +834,7 @@ func (p *awsSource) putSinglepart(ctx context.Context, key string, object guard.
 	}()
 
 	var eTag string
-	err = p.retrier.Do(ctx, "put object", func(ctx context.Context) error {
+	err = p.retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := reader.Seek(0, io.SeekStart)
 		if inErr != nil {
 			return fmt.Errorf("cannot rewind object: %w", inErr)
@@ -918,7 +918,7 @@ func (p *awsSource) putMultipart(ctx context.Context, key string, object guard.R
 	numParts := int((size + multipartPartSize - 1) / multipartPartSize)
 	ctx = log.WithValues(ctx, "totalParts", numParts)
 
-	return p.putMultipartRetrier.Do(ctx, "put object", func(ctx context.Context) error {
+	return p.putMultipartRetrier.Do(ctx, func(ctx context.Context) error {
 		var uploadID string
 		var parts []s3types.CompletedPart
 		var resumable bool
@@ -1031,7 +1031,7 @@ func (p *awsSource) listMultipartUploads(ctx context.Context, key string) ([]str
 	var uploadIDs []string
 	for {
 		var r *s3.ListMultipartUploadsOutput
-		err := p.retrier.Do(ctx, "list multipart uploads", func(ctx context.Context) error {
+		err := p.retrier.Do(ctx, func(ctx context.Context) error {
 			var inErr error
 			r, inErr = p.s3Client.ListMultipartUploads(ctx, input)
 			if inErr != nil {
@@ -1073,7 +1073,7 @@ func (p *awsSource) listCompletedParts(ctx context.Context, key, uploadID string
 	numCompletedParts := 0
 	for {
 		var r *s3.ListPartsOutput
-		err := p.retrier.Do(ctx, "list parts", func(ctx context.Context) error {
+		err := p.retrier.Do(ctx, func(ctx context.Context) error {
 			var inErr error
 			r, inErr = p.s3Client.ListParts(ctx, input)
 			if inErr != nil {
@@ -1139,7 +1139,7 @@ func (p *awsSource) createMultipartUpload(ctx context.Context, key, contentType 
 		input.ContentType = &contentType
 	}
 	var r *s3.CreateMultipartUploadOutput
-	err := p.retrier.Do(ctx, "create multipart upload", func(ctx context.Context) error {
+	err := p.retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.s3Client.CreateMultipartUpload(ctx, input)
 		if inErr != nil {
@@ -1176,7 +1176,7 @@ func (p *awsSource) uploadParts(ctx context.Context, key, uploadID string, objec
 
 		uploadParts.Go(func(ctx context.Context) error {
 			var r *s3.UploadPartOutput
-			inErr := p.retrier.Do(ctx, "upload part", func(ctx context.Context) error {
+			inErr := p.retrier.Do(ctx, func(ctx context.Context) error {
 				obj, inInErr := object.OpenRange(ctx, offset, length)
 				if inInErr != nil {
 					return fmt.Errorf("cannot open part %d: %w", partNumber, inInErr)
@@ -1247,7 +1247,7 @@ func (*awsSource) assembleETag(parts []s3types.CompletedPart) (string, error) {
 
 func (p *awsSource) abortUpload(ctx context.Context, key, uploadID string) error {
 	log.Debug(ctx, "Aborting multipart upload")
-	return p.retrier.Do(ctx, "abort multipart upload", func(ctx context.Context) error {
+	return p.retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.s3Client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
 			Bucket:   &p.srcCfg.Bucket,
 			Key:      &key,
@@ -1268,7 +1268,7 @@ func (p *awsSource) abortUpload(ctx context.Context, key, uploadID string) error
 func (p *awsSource) completeUpload(ctx context.Context, key, uploadID string, parts []s3types.CompletedPart, size int64) error {
 	log.Debug(ctx, "Completing multipart upload")
 
-	return p.retrier.Do(ctx, "complete multipart upload", func(ctx context.Context) error {
+	return p.retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.s3Client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 			Bucket:        &p.srcCfg.Bucket,
 			Key:           &key,
@@ -1418,7 +1418,7 @@ func (p *awsTarget) Publish(ctx context.Context, flavor string, manifest *garden
 
 		images, inErr := p.publish(ctx, p.source, imagePath.Key, image, tags, arch, requireUEFI, uefiData, false)
 		if inErr != nil {
-			return nil, inErr
+			return nil, fmt.Errorf("cannot publish: %w", inErr)
 		}
 		return func() error {
 			outputImages = append(outputImages, images...)
@@ -1438,7 +1438,7 @@ func (p *awsTarget) Publish(ctx context.Context, flavor string, manifest *garden
 
 			images, inErr := p.publish(ctx, source, imagePath.Key, image, tags, arch, requireUEFI, uefiData, true)
 			if inErr != nil {
-				return nil, inErr
+				return nil, fmt.Errorf("cannot publish to China: %w", inErr)
 			}
 			return func() error {
 				outputImages = append(outputImages, images...)
@@ -1618,7 +1618,7 @@ func (p *awsTarget) importSnapshot(ctx context.Context, source ObjectSource, key
 	log.Info(ctx, "Importing snapshot")
 	clientToken := uuid.NewString()
 	var r *ec2.ImportSnapshotOutput
-	err := p.environment(china).retrier.Do(ctx, "import snapshot", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.environment(china).ec2Client.ImportSnapshot(ctx, &ec2.ImportSnapshotInput{
 			ClientToken: &clientToken,
@@ -1656,7 +1656,7 @@ func (p *awsTarget) importSnapshot(ctx context.Context, source ObjectSource, key
 	status := "active"
 	for status == "active" {
 		var s *ec2.DescribeImportSnapshotTasksOutput
-		err = p.environment(china).retrier.Do(ctx, "describe import snapshot tasks", func(ctx context.Context) error {
+		err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 			var inErr error
 			s, inErr = p.environment(china).ec2Client.DescribeImportSnapshotTasks(ctx, &ec2.DescribeImportSnapshotTasksInput{
 				ImportTaskIds: []string{*r.ImportTaskId},
@@ -1709,7 +1709,7 @@ func (p *awsTarget) importSnapshot(ctx context.Context, source ObjectSource, key
 
 func (p *awsTarget) attachTags(ctx context.Context, obj string, tags []ec2types.Tag, china bool) error {
 	log.Debug(ctx, "Creating tags")
-	return p.environment(china).retrier.Do(ctx, "create tags", func(ctx context.Context) error {
+	return p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment(china).ec2Client.CreateTags(ctx, &ec2.CreateTagsInput{
 			Resources: []string{obj},
 			Tags:      tags,
@@ -1782,7 +1782,7 @@ func (p *awsTarget) registerImage(ctx context.Context, snapshot, image string, a
 
 	log.Info(ctx, "Registering image")
 	var r *ec2.RegisterImageOutput
-	err := p.environment(china).registerImageRetrier.Do(ctx, "register image", func(ctx context.Context) error {
+	err := p.environment(china).registerImageRetrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.environment(china).ec2Client.RegisterImage(ctx, &params)
 		if inErr != nil {
@@ -1859,7 +1859,7 @@ func (p *awsTarget) copyImage(ctx context.Context, image, imageID, region, toReg
 	log.Info(ctx, "Copying image")
 	clientToken := uuid.NewString()
 	var r *ec2.CopyImageOutput
-	err := p.environment(china).retrier.Do(ctx, "copy image", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.environment(china).ec2Client.CopyImage(ctx, &ec2.CopyImageInput{
 			ClientToken:   &clientToken,
@@ -1894,13 +1894,13 @@ func (p *awsTarget) waitForImage(ctx context.Context, imageID, region string, ch
 	var state ec2types.ImageState
 	for state != ec2types.ImageStateAvailable {
 		var r *ec2.DescribeImagesOutput
-		err := p.environment(china).retrier.Do(ctx, "describe images", func(ctx context.Context) error {
+		err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 			var inErr error
 			r, inErr = p.environment(china).ec2Client.DescribeImages(ctx, &ec2.DescribeImagesInput{
 				ImageIds: []string{imageID},
 			}, overrideRegion(region))
 			if inErr != nil {
-				return fmt.Errorf("cannot describe image: %w", inErr)
+				return fmt.Errorf("cannot describe images: %w", inErr)
 			}
 
 			return nil
@@ -1909,7 +1909,7 @@ func (p *awsTarget) waitForImage(ctx context.Context, imageID, region string, ch
 			return err
 		}
 		if len(r.Images) != 1 || r.NextToken != nil {
-			return errors.New("cannot describe image: missing images")
+			return errors.New("cannot describe images: missing images")
 		}
 		state = r.Images[0].State
 
@@ -1932,7 +1932,7 @@ func (p *awsTarget) waitForImage(ctx context.Context, imageID, region string, ch
 
 func (p *awsTarget) makePublic(ctx context.Context, imageID, region string, china bool) error {
 	log.Debug(ctx, "Modifying image attribute")
-	return p.environment(china).retrier.Do(ctx, "modify image attribute", func(ctx context.Context) error {
+	return p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment(china).ec2Client.ModifyImageAttribute(ctx, &ec2.ModifyImageAttributeInput{
 			ImageId:   &imageID,
 			Attribute: new("launchPermission"),
@@ -2025,7 +2025,7 @@ func (p *awsTarget) deregisterImage(ctx context.Context, imageID, region string,
 	log.Debug(ctx, "Describing images")
 	var imageExists bool
 	var snapshots []string
-	err := p.environment(china).retrier.Do(ctx, "describe images", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		r, inErr := p.environment(china).ec2Client.DescribeImages(ctx, &ec2.DescribeImagesInput{
 			ImageIds: []string{imageID},
 		}, overrideRegion(region))
@@ -2035,7 +2035,7 @@ func (p *awsTarget) deregisterImage(ctx context.Context, imageID, region string,
 				return nil
 			}
 
-			return fmt.Errorf("cannot describe image: %w", inErr)
+			return fmt.Errorf("cannot describe images: %w", inErr)
 		}
 
 		imageExists = slices.ContainsFunc(r.Images, func(image ec2types.Image) bool {
@@ -2066,7 +2066,7 @@ func (p *awsTarget) deregisterImage(ctx context.Context, imageID, region string,
 
 	log.Info(ctx, "Deregistering image")
 	var r *ec2.DeregisterImageOutput
-	err = p.environment(china).retrier.Do(ctx, "deregister image", func(ctx context.Context) error {
+	err = p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.environment(china).ec2Client.DeregisterImage(ctx, &ec2.DeregisterImageInput{
 			ImageId:                   &imageID,
@@ -2193,7 +2193,7 @@ func (p *awsTarget) deleteSnapshotFromImportTask(ctx context.Context, importTask
 	status := "active"
 	for status == "active" {
 		var s *ec2.DescribeImportSnapshotTasksOutput
-		err := p.environment(china).retrier.Do(ctx, "describe import snapshot tasks", func(ctx context.Context) error {
+		err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 			var inErr error
 			s, inErr = p.environment(china).ec2Client.DescribeImportSnapshotTasks(ctx, &ec2.DescribeImportSnapshotTasksInput{
 				ImportTaskIds: []string{importTaskID},
@@ -2250,7 +2250,7 @@ func (p *awsTarget) deleteSnapshotFromImportTask(ctx context.Context, importTask
 func (p *awsTarget) deleteSnapshot(ctx context.Context, snapshot, region string, steamroll, china bool) error {
 	log.Debug(ctx, "Describing snapshots")
 	var snapshotExists bool
-	err := p.environment(china).retrier.Do(ctx, "describe snapshots", func(ctx context.Context) error {
+	err := p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		r, inErr := p.environment(china).ec2Client.DescribeSnapshots(ctx, &ec2.DescribeSnapshotsInput{
 			SnapshotIds: []string{snapshot},
 		}, overrideRegion(region))
@@ -2259,7 +2259,7 @@ func (p *awsTarget) deleteSnapshot(ctx context.Context, snapshot, region string,
 				return nil
 			}
 
-			return fmt.Errorf("cannot describe snapshot: %w", inErr)
+			return fmt.Errorf("cannot describe snapshots: %w", inErr)
 		}
 		snapshotExists = len(r.Snapshots) > 0
 
@@ -2282,7 +2282,7 @@ func (p *awsTarget) deleteSnapshot(ctx context.Context, snapshot, region string,
 
 func (p *awsTarget) deleteSnapshotIfExists(ctx context.Context, snapshot, region string, china bool) error {
 	log.Info(ctx, "Deleting snapshot")
-	return p.environment(china).retrier.Do(ctx, "delete snapshot", func(ctx context.Context) error {
+	return p.environment(china).retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment(china).ec2Client.DeleteSnapshot(ctx, &ec2.DeleteSnapshotInput{
 			SnapshotId: &snapshot,
 		}, overrideRegion(region))

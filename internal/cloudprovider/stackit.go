@@ -377,7 +377,7 @@ func (p *stackit) createImage(ctx context.Context, region, publishToken, image, 
 
 	log.Info(ctx, "Creating image")
 	var r *iaas.ImageCreateResponse
-	err := p.environment().retrier.Do(ctx, "create image", func(ctx context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.environment().client.DefaultAPI.CreateImage(ctx, p.environment().roundTripper.projectID(),
 			region).CreateImagePayload(payload).Execute()
@@ -415,7 +415,7 @@ func (p *stackit) createImage(ctx context.Context, region, publishToken, image, 
 
 func (p *stackit) removePublishToken(ctx context.Context, region, imageID string) error {
 	log.Debug(ctx, "Updating image")
-	return p.environment().retrier.Do(ctx, "update image", func(ctx context.Context) error {
+	return p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment().client.DefaultAPI.UpdateImage(ctx, p.environment().roundTripper.projectID(), region,
 			imageID).UpdateImagePayload(iaas.UpdateImagePayload{
 			Labels: map[string]any{
@@ -448,7 +448,7 @@ func (p *stackit) putImageData(ctx context.Context, uploadURL string, source Obj
 	}()
 
 	log.Debug(ctx, "Uploading image data")
-	err = p.environment().uploadRetrier.Do(ctx, "upload image", func(ctx context.Context) error {
+	err = p.environment().uploadRetrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := obj.Seek(0, io.SeekStart)
 		if inErr != nil {
 			return fmt.Errorf("cannot rewind object: %w", inErr)
@@ -497,11 +497,11 @@ func (p *stackit) putImageData(ctx context.Context, uploadURL string, source Obj
 
 func (p *stackit) waitForImage(ctx context.Context, region, imageID string) error {
 	log.Debug(ctx, "Getting image")
-	return p.environment().imageRetrier.Do(ctx, "wait for image", func(ctx context.Context) error {
+	return p.environment().imageRetrier.Do(ctx, func(ctx context.Context) error {
 		var status string
 		for status != "AVAILABLE" {
 			var img *iaas.Image
-			inErr := p.environment().retrier.Do(ctx, "get image", func(ctx context.Context) error {
+			inErr := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 				var inInErr error
 				img, inInErr = p.environment().client.DefaultAPI.GetImage(ctx, p.environment().roundTripper.projectID(), region,
 					imageID).Execute()
@@ -620,7 +620,7 @@ func (p *stackit) Unpublish(ctx context.Context, manifest *gardenlinux.Manifest,
 func (p *stackit) imageExists(ctx context.Context, region, imageID string) (bool, error) {
 	log.Debug(ctx, "Getting image")
 	var exists bool
-	err := p.environment().retrier.Do(ctx, "get image", func(ctx context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		_, inErr := p.environment().client.DefaultAPI.GetImage(ctx, p.environment().roundTripper.projectID(), region, imageID).Execute()
 		if inErr != nil {
 			apiErr, ok := errors.AsType[*oapierror.GenericOpenAPIError](inErr)
@@ -644,7 +644,7 @@ func (p *stackit) imageExists(ctx context.Context, region, imageID string) (bool
 
 func (p *stackit) deleteImage(ctx context.Context, region, imageID string) error {
 	log.Info(ctx, "Deleting image")
-	return p.environment().retrier.Do(ctx, "delete image", func(ctx context.Context) error {
+	return p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		inErr := p.environment().client.DefaultAPI.DeleteImage(ctx, p.environment().roundTripper.projectID(), region, imageID).Execute()
 		if inErr != nil {
 			apiErr, ok := errors.AsType[*oapierror.GenericOpenAPIError](inErr)
@@ -716,7 +716,7 @@ func (p *stackit) Rollback(ctx context.Context, operations map[string]resilience
 func (p *stackit) deleteImages(ctx context.Context, region, publishToken string) error {
 	log.Debug(ctx, "Listing images")
 	var r *iaas.ImageListResponse
-	err := p.environment().retrier.Do(ctx, "list images", func(ctx context.Context) error {
+	err := p.environment().retrier.Do(ctx, func(ctx context.Context) error {
 		var inErr error
 		r, inErr = p.environment().client.DefaultAPI.ListImages(ctx, p.environment().roundTripper.projectID(),
 			region).LabelSelector("publish_token=" + publishToken).Execute()
