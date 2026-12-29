@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/hashicorp/go-retryablehttp"
 	"github.com/hashicorp/vault/api"
 	"github.com/hashicorp/vault/api/auth/approle"
@@ -906,6 +907,17 @@ func (p *vault) readSecret(ctx context.Context, key string) (*api.Secret, *api.L
 	}
 	if secret.Data == nil {
 		return nil, nil, errors.New("cannot get secret: secret has no data")
+	}
+
+	var data struct {
+		TokenTTL int `mapstructure:"token_ttl"`
+	}
+	err = mapstructure.Decode(secret.Data, &data)
+	if err == nil && data.TokenTTL > 0 && secret.LeaseID == "" {
+		secret.Auth = &api.SecretAuth{
+			ClientToken:   "token",
+			LeaseDuration: data.TokenTTL,
+		}
 	}
 
 	var watcher *api.LifetimeWatcher
